@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Tights Physics</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1c22; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #eee; }
+  canvas { display: block; touch-action: none; }
+  #ui {
+    position: fixed; top: 12px; left: 12px; width: 230px;
+    background: rgba(20, 21, 28, 0.82); backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,0.08); border-radius: 14px;
+    padding: 12px 14px; font-size: 13px; user-select: none;
+  }
+  #ui.collapsed .body { display: none; }
+  #ui header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  #ui h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  #toggle { background: none; border: 0; color: #aaa; font-size: 16px; cursor: pointer; padding: 0 4px; }
+  .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 12px 0 10px; }
+  .modes button, #reset {
+    background: #2a2c37; color: #ddd; border: 1px solid #383b48; border-radius: 9px;
+    padding: 7px 0; font-size: 12px; cursor: pointer;
+  }
+  .modes button.on { background: #e85d8a; border-color: #e85d8a; color: #fff; }
+  label { display: block; margin: 8px 0 2px; color: #bbb; }
+  input[type=range] { width: 100%; accent-color: #e85d8a; }
+  .colors { display: flex; gap: 8px; margin: 8px 0 12px; }
+  .sw { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; box-shadow: inset 0 0 0 1px rgba(255,255,255,.2); }
+  .sw.on { border-color: #e85d8a; }
+  #reset { width: 100%; }
+  .hint { color: #8a8d9a; font-size: 11.5px; line-height: 1.4; margin: 10px 0 0; }
+  #stats { position: fixed; right: 10px; bottom: 8px; font-size: 11px; color: #777; font-variant-numeric: tabular-nums; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="ui">
+  <header><h1>Колготки · физика</h1><button id="toggle" title="Свернуть">▾</button></header>
+  <div class="body">
+    <div class="modes">
+      <button data-mode="pull" class="on">✋ Тянуть</button>
+      <button data-mode="scratch">💅 Рвать</button>
+      <button data-mode="press">👆 Нажать</button>
+    </div>
+    <label>Плотность: <b id="denv">40</b> den</label>
+    <input type="range" id="den" min="8" max="120" value="40">
+    <label>Прочность ткани: <b id="strv">1.0</b>×</label>
+    <input type="range" id="str" min="0.4" max="2.5" step="0.05" value="1">
+    <label>Цвет</label>
+    <div class="colors" id="colors"></div>
+    <button id="reset">↺ Новые колготки</button>
+    <p class="hint">Тяни ткань, пока не порвётся. Под натяжением дырки пускают стрелки. Ноги мягкие, можно нажать. По пустому месту: вращать камеру, колесо или щипок: зум.</p>
+  </div>
+</div>
+<div id="stats"></div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>
