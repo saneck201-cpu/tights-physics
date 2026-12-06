@@ -152,7 +152,7 @@ class Skin {
 // Колготки
 // ============================================================================
 class Tights {
-  constructor(M, skin, material, rungMaterial) {
+  constructor(M, skin, material) {
     this.skin = skin;
     const R = M.tightsP, Q = M.tightsQ;
     const n = R.length / 3, nq = Q.length / 4;
@@ -246,8 +246,16 @@ class Tights {
 
     this.torn = new Uint8Array(nq);
     this.fronts = [];
-    this.rungs = [];
     this.broken = 0;
+    this.material = material;
+    this.R = R.slice();
+    // середины рёбер в «надетом» (rest) пространстве — для дыр-масок
+    this.mid = new Float32Array(nStruct * 3);
+    for (let e = 0; e < nStruct; e++) for (let c = 0; c < 3; c++) this.mid[e * 3 + c] = (R[this.ea[e] * 3 + c] + R[this.eb[e] * 3 + c]) / 2;
+    this.holes = []; this.runList = []; this.uniformsDirty = true;
+    this.comp = new Float32Array(n * 2);
+    this.baseC = null; this.baseW = new Float32Array(n); this.swCur = new Float32Array(n);
+    this.dead = new Float32Array(n);
 
     // --- геометрия
     const g = new THREE.BufferGeometry();
@@ -255,6 +263,9 @@ class Tights {
     g.setAttribute('aStretch', new THREE.BufferAttribute(this.stretch, 1));
     g.setAttribute('aDamage', new THREE.BufferAttribute(this.damage, 1));
     g.setAttribute('aRest', new THREE.BufferAttribute(R.slice(), 3));
+    g.setAttribute('aCyl', new THREE.BufferAttribute(Tights.cylCoords(R), 4));
+    g.setAttribute('aComp', new THREE.BufferAttribute(this.comp, 2));
+    g.setAttribute('aDead', new THREE.BufferAttribute(this.dead, 1));
     g.setIndex(new THREE.BufferAttribute(new Uint32Array(nq * 6), 1));
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0.6, 0), 1.2);
     this.geometry = g;
@@ -263,23 +274,12 @@ class Tights {
     this.mesh.renderOrder = 2;
     this.mesh.userData.tights = this;
 
-    const rg = new THREE.BufferGeometry();
-    rg.setAttribute('position', g.attributes.position);
-    rg.setIndex(new THREE.BufferAttribute(new Uint32Array(20000), 1));
-    rg.setDrawRange(0, 0);
-    rg.boundingSphere = g.boundingSphere;
-    this.rungGeo = rg;
-    this.rungMesh = new THREE.LineSegments(rg, rungMaterial);
-    this.rungMesh.renderOrder = 3;
-    this.rungsDirty = false;
-
     this.updateStretch();
   }
 
   rebuildIndex() {
     const ix = this.geometry.index.array, Q = this.Q; let c = 0;
     for (let q = 0; q < this.nq; q++) {
-      if (this.torn[q]) continue;
       const a = Q[q * 4], b = Q[q * 4 + 1], cc = Q[q * 4 + 2], d = Q[q * 4 + 3];
       ix[c++] = a; ix[c++] = b; ix[c++] = cc; ix[c++] = a; ix[c++] = cc; ix[c++] = d;
     }
@@ -287,12 +287,64 @@ class Tights {
     this.geometry.index.needsUpdate = true;
     this.dirty = false;
   }
-  rebuildRungs() {
-    const ix = this.rungGeo.index.array; let c = 0;
-    for (const e of this.rungs) { if (!this.alive[e] || c > ix.length - 2) continue; ix[c++] = this.ea[e]; ix[c++] = this.eb[e]; }
-    this.rungGeo.setDrawRange(0, c);
-    this.rungGeo.index.needsUpdate = true;
-    this.rungsDirty = false;
+  // цилиндрические координаты по каждой ноге: u — дуга вокруг (м), v — высота, угол, радиус
+  static cylCoords(R) {
+    const n = R.length / 3, NB = 120, BS = 0.01;
+    // центр и радиус ноги по высоте: среднее по слоям, затем сглаживание и линейная интерполяция
+    const cx = [new Float64Array(NB), new Float64Array(NB)], cz = [new Float64Array(NB), new Float64Array(NB)];
+    const cr = [new Float64Array(NB), new Float64Array(NB)], cn = [new Float64Array(NB), new Float64Array(NB)];
+    const bin = (y) => Math.max(0, Math.min(NB - 1, Math.floor(y / BS)));
+    for (let i = 0; i < n; i++) { const s = R[i * 3] > 0 ? 1 : 0, b = bin(R[i * 3 + 1]); cx[s][b] += R[i * 3]; cz[s][b] += R[i * 3 + 2]; cn[s][b]++; }
+    const fillSmooth = (arr, cnt, s) => {
+      for (let b = 0; b < NB; b++) arr[b] = cnt[b] ? arr[b] / cnt[b] : NaN;
+      let last = NaN; for (let b = 0; b < NB; b++) { if (!isNaN(arr[b])) last = arr[b]; else arr[b] = last; }
+      last = NaN; for (let b = NB - 1; b >= 0; b--) { if (!isNaN(arr[b])) last = arr[b]; else arr[b] = last; }
+      for (let it = 0; it < 4; it++) { const t = arr.slice(); for (let b = 1; b < NB - 1; b++) arr[b] = (t[b - 1] + 2 * t[b] + t[b + 1]) / 4; }
+    };
+    for (const s of [0, 1]) { fillSmooth(cx[s], cn[s]); fillSmooth(cz[s], cn[s]); }
+    const at = (arr, y) => { const f = Math.max(0, Math.min(NB - 1.001, y / BS - 0.5)), b = f | 0, t = f - b; return arr[b] * (1 - t) + arr[b + 1] * t; };
+    for (let i = 0; i < n; i++) { const s = R[i * 3] > 0 ? 1 : 0, y = R[i * 3 + 1], b = bin(y); cr[s][b] += Math.hypot(R[i * 3] - at(cx[s], y), R[i * 3 + 2] - at(cz[s], y)); }
+    for (const s of [0, 1]) fillSmooth(cr[s], cn[s]);
+    const out = new Float32Array(n * 4);
+    for (let i = 0; i < n; i++) {
+      const s = R[i * 3] > 0 ? 1 : 0, y = R[i * 3 + 1];
+      const r = at(cr[s], y), ang = Math.atan2(R[i * 3] - at(cx[s], y), R[i * 3 + 2] - at(cz[s], y));
+      out[i * 4] = ang * r + s * 0.5; out[i * 4 + 1] = y; out[i * 4 + 2] = ang; out[i * 4 + 3] = r;
+    }
+    return out;
+  }
+
+  // дыра-маска: растёт, чтобы накрыть все разрывы рядом; ткань внутри физически распускается
+  addHole(e) {
+    const mx = this.mid[e * 3], my = this.mid[e * 3 + 1], mz = this.mid[e * 3 + 2];
+    let best = null, bd = Infinity;
+    for (const h of this.holes) {
+      const d = Math.hypot(mx - h.x, (my - h.y) * 0.72, mz - h.z);
+      if (d - h.r < bd) { bd = d - h.r; best = h; best.d = d; }
+    }
+    let h;
+    if (best && (bd < 0.012 || this.holes.length >= 48)) { h = best; h.r = Math.min(0.05, Math.max(h.r, best.d * 1.05 + 0.002)); }
+    else { h = { x: mx, y: my, z: mz, r: 0.0035 }; this.holes.push(h); }
+    const r2 = (h.r * 0.85) ** 2, M = this.mid;
+    for (let k = 0; k < this.nStruct; k++) {
+      if (!this.alive[k]) continue;
+      const dx = M[k * 3] - h.x, dy = (M[k * 3 + 1] - h.y) * 0.72, dz = M[k * 3 + 2] - h.z;
+      if (dx * dx + dy * dy + dz * dz < r2) { this.alive[k] = 0; this.tearQuad(this.eq0[k]); this.tearQuad(this.eq1[k]); }
+    }
+    this.uniformsDirty = true;
+    return h;
+  }
+
+  captureBase() { this.baseC = this.cstrain.slice(); this.baseW.set(this.swCur); }
+
+  writeUniforms() {
+    const u = this.material.userData.uniforms;
+    const H = this.holes, Rn = this.runList;
+    u.uHoleCount.value = Math.min(48, H.length);
+    for (let i = 0; i < u.uHoleCount.value; i++) u.uHoles.value[i].set(H[i].x, H[i].y, H[i].z, H[i].r);
+    u.uRunCount.value = Math.min(24, Rn.length);
+    for (let i = 0; i < u.uRunCount.value; i++) { const r = Rn[i]; u.uRuns.value[i].set(r.x, r.z, r.y0, r.y1); u.uRunW.value[i] = r.w; }
+    this.uniformsDirty = false;
   }
 
   tearQuad(q) {
@@ -300,19 +352,25 @@ class Tights {
     this.torn[q] = 1;
     this.alive[this.qd[q * 2]] = 0; this.alive[this.qd[q * 2 + 1]] = 0;
     for (const b of this.qb[q]) this.alive[b] = 0;
-    this.dirty = true;
   }
 
   // разрыв ребра. spawn — вероятность пустить стрелку
   breakEdge(e, spawn = 0.1) {
     if (!this.alive[e] || e >= this.nStruct) return;
     const t = this.type[e];
-    if (t === RUNG) { this.alive[e] = 0; this.rungsDirty = true; return; }
+    if (t === RUNG) { this.alive[e] = 0; return; }
     this.alive[e] = 0; this.broken++;
     this.tearQuad(this.eq0[e]); this.tearQuad(this.eq1[e]);
-    if (t === COURSE && !this.band[e] && this.fronts.length < 10) {
-      if (Math.random() < spawn) this.fronts.push({ e, q: this.eq0[e], len: 0, max: 10 + (Math.random() * 45) | 0, idle: 0 });
-      if (Math.random() < spawn) this.fronts.push({ e, q: this.eq1[e], len: 0, max: 10 + (Math.random() * 45) | 0, idle: 0 });
+    const h = this.addHole(e);
+    if (t === COURSE && !this.band[e] && this.fronts.length < 10 && this.runList.length < 24) {
+      const L = Math.hypot(this.R[this.ea[e] * 3] - this.R[this.eb[e] * 3], this.R[this.ea[e] * 3 + 2] - this.R[this.eb[e] * 3 + 2]);
+      for (const q of [this.eq0[e], this.eq1[e]]) {
+        if (Math.random() >= spawn || this.runList.length >= 24) continue;
+        const run = { x: h.x, z: h.z, y0: h.y, y1: h.y, w: Math.max(0.0012, L * 0.5) };
+        this.runList.push(run);
+        this.fronts.push({ e, q, len: 0, max: 5 + (Math.random() * 22) | 0, idle: 0, run });
+      }
+      this.uniformsDirty = true;
     }
   }
 
@@ -323,7 +381,7 @@ class Tights {
     this.a0[e] = A0[RUNG]; this.knl[e] = 0; this.ac[e] = ACOMP[RUNG];
     this.thr[e] = 1.2 + Math.random() * 1.5;
     this.tearQuad(this.eq0[e]); this.tearQuad(this.eq1[e]);
-    this.rungs.push(e); this.rungsDirty = true; this.broken++;
+    this.broken++;
   }
 
   strain(e) {
@@ -345,7 +403,11 @@ class Tights {
       if (this.type[e2] === RUNG || !this.alive[e2]) { f.e = e2; f.q = nextQ; out.push(f); continue; }
       const st = this.strain(e2);
       if (st > 0.04) {
-        if (Math.random() < Math.min(0.45, 0.12 * (st / 0.1) ** 2)) { this.toRung(e2); f.e = e2; f.q = nextQ; f.len++; f.idle = 0; }
+        if (Math.random() < Math.min(0.45, 0.12 * (st / 0.1) ** 2)) {
+          this.toRung(e2); f.e = e2; f.q = nextQ; f.len++; f.idle = 0;
+          const y = this.mid[e2 * 3 + 1];
+          f.run.y0 = Math.min(f.run.y0, y); f.run.y1 = Math.max(f.run.y1, y); this.uniformsDirty = true;
+        }
         out.push(f);
       } else if (++f.idle < 1200) out.push(f);
     }
@@ -446,7 +508,13 @@ class Tights {
         if (this.type[e] === COURSE) { sc += s; nc++; } else { sw += s; nw++; }
       }
       sc = nc ? sc / nc : 0; sw = nw ? sw / nw : 0;
-      cs[k] = sc;
+      cs[k] = sc; this.swCur[k] = sw;
+      if (this.baseC) {
+        this.comp[k * 2] = Math.min(1, Math.max(0, (this.baseC[k] - sc - 0.03) / 0.1));
+        this.comp[k * 2 + 1] = Math.min(1, Math.max(0, (this.baseW[k] - sw - 0.03) / 0.08));
+      }
+      // частица без единой целой связи — обрывок: прячем и замораживаем
+      if (nc + nw === 0 && this.invMass[k] !== 0 && !this.grabbed[k]) { this.dead[k] = 1; this.invMass[k] = 0; }
       // относительно растяжения «надетых» колготок (они уже растянуты на ~14%)
       st[k] = Math.max(0, (1 + Math.max(sc, 0)) * (1 + Math.max(sw, 0)) / (1.16 * 1.05) - 1);
       dm[k] = tot ? bad / tot : 0;
@@ -463,8 +531,9 @@ class Tights {
     g.attributes.position.needsUpdate = true;
     g.attributes.aStretch.needsUpdate = true;
     g.attributes.aDamage.needsUpdate = true;
-    if (this.dirty) this.rebuildIndex();
-    if (this.rungsDirty) this.rebuildRungs();
+    g.attributes.aComp.needsUpdate = true;
+    g.attributes.aDead.needsUpdate = true;
+    if (this.uniformsDirty) this.writeUniforms();
     g.computeVertexNormals();
   }
 
@@ -575,28 +644,122 @@ function tightsMaterial() {
     transparent: true, depthWrite: false,
     blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
   });
-  m.userData.uniforms = { uDensity: { value: 0.6 }, uSpecKeep: { value: 0.65 } };
+  m.userData.uniforms = {
+    uDensity: { value: 0.6 }, uSpecKeep: { value: 0.45 },
+    uHoles: { value: Array.from({ length: 48 }, () => new THREE.Vector4()) }, uHoleCount: { value: 0 },
+    uRuns: { value: Array.from({ length: 24 }, () => new THREE.Vector4()) }, uRunW: { value: new Array(24).fill(0) }, uRunCount: { value: 0 },
+    uPattern: { value: 0 }, uGlint: { value: 0.2 }, uFrost: { value: 0.3 }, uWeave: { value: 1.0 },
+    uKeyDir: { value: new THREE.Vector3(0, 1, 0) },
+  };
   m.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, m.userData.uniforms);
     sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute float aStretch; attribute float aDamage; attribute vec3 aRest;\nvarying float vStretch; varying float vDamage; varying vec3 vRest;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvStretch = aStretch; vDamage = aDamage; vRest = aRest;');
+      .replace('#include <common>', `#include <common>
+        attribute float aStretch; attribute float aDamage; attribute vec3 aRest; attribute vec4 aCyl; attribute vec2 aComp; attribute float aDead;
+        varying float vStretch; varying vec3 vRest; varying vec4 vCyl; varying vec2 vComp; varying float vDead;`)
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvStretch = aStretch; vRest = aRest; vCyl = aCyl; vComp = aComp; vDead = aDead;');
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform float uDensity; uniform float uSpecKeep; varying float vStretch; varying float vDamage; varying vec3 vRest;')
+      .replace('#include <common>', `#include <common>
+        uniform float uDensity; uniform float uSpecKeep;
+        uniform vec4 uHoles[48]; uniform int uHoleCount;
+        uniform vec4 uRuns[24]; uniform float uRunW[24]; uniform int uRunCount;
+        uniform int uPattern; uniform float uGlint; uniform float uFrost; uniform float uWeave; uniform vec3 uKeyDir;
+        varying float vStretch; varying vec3 vRest; varying vec4 vCyl; varying vec2 vComp; varying float vDead;
+        float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float h31(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+        float vn3(vec3 p) {
+          vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(mix(h31(i), h31(i + vec3(1,0,0)), f.x), mix(h31(i + vec3(0,1,0)), h31(i + vec3(1,1,0)), f.x), f.y),
+                     mix(mix(h31(i + vec3(0,0,1)), h31(i + vec3(1,0,1)), f.x), mix(h31(i + vec3(0,1,1)), h31(i + vec3(1,1,1)), f.x), f.y), f.z);
+        }`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        float fray = 0.0, rungCov = 0.0, Ag = 1.0;
+        if (vDead > 0.001 || vStretch > 2.6) discard;
         {
+          // ---- дыры и стрелки (маска в «надетом» пространстве: края круглые, не зависят от сетки)
+          float rough = vn3(vRest * 650.0) * 0.6 + vn3(vRest * 2100.0) * 0.4;
+          for (int i = 0; i < 48; i++) {
+            if (i >= uHoleCount) break;
+            vec4 h = uHoles[i];
+            vec3 d = (vRest - h.xyz) * vec3(1.0, 0.72, 1.0);
+            float nd = length(d) / h.w + (rough - 0.5) * 0.5;
+            if (nd < 1.0) discard;
+            fray = max(fray, 1.0 - smoothstep(1.0, 1.5, nd));
+          }
+          for (int i = 0; i < 24; i++) {
+            if (i >= uRunCount) break;
+            vec4 r = uRuns[i];
+            float yy = vRest.y, ext = 0.007;
+            if (yy < r.z - ext || yy > r.w + ext) continue;
+            float tip = clamp(min(yy - (r.z - ext), (r.w + ext) - yy) / ext, 0.0, 1.0);
+            float we = uRunW[i] * mix(0.12, 1.0, tip);
+            float nd = length(vRest.xz - r.xy) / we + (rough - 0.5) * 0.45;
+            if (nd < 1.0) {
+              // лесенка: поперечные нитки-перемычки
+              float t = yy / 0.0012, lw = fwidth(t);
+              float cov = lw > 0.4 ? 0.18 : 1.0 - smoothstep(0.09 - lw, 0.09 + lw, abs(fract(t) - 0.5) - 0.41);
+              if (cov < 0.04) discard;
+              rungCov = max(rungCov, cov);
+            }
+            fray = max(fray, 1.0 - smoothstep(1.0, 1.8, nd));
+          }
+
           float ndv = clamp(abs(dot(normal, normalize(vViewPosition))), 0.04, 1.0);
           // растянутые нити расходятся → ткань тоньше
           float dens = uDensity / (1.0 + 2.0 * vStretch);
-          // вязка: мелкие петли, гаснут на расстоянии (без муара)
-          vec3 gp = vRest * vec3(1500.0, 1100.0, 1500.0);
-          float fw = clamp(length(fwidth(gp)) * 0.6, 0.0, 1.0);
-          float knit = 0.5 + 0.5 * sin(gp.x + gp.z) * sin(gp.y * 1.3);
-          dens *= mix(0.86 + 0.28 * knit, 1.0, fw);
-          // у краёв дырок — распущенные петли гуще и светлее
-          dens = clamp(dens + vDamage * 0.3, 0.0, 0.995);
-          // закон Бера: под углом луч проходит больше нитей → края ноги темнее
-          diffuseColor.a = 1.0 - pow(1.0 - dens, 1.0 / ndv);
+          vec2 uv = vCyl.xy;
+
+          // ---- узоры
+          if (uPattern == 1) {            // горошек
+            vec2 g = uv / 0.009; g.x += 0.5 * mod(floor(g.y), 2.0);
+            float d = length((fract(g) - 0.5) * 0.009), aa = fwidth(d) + 1e-6;
+            float mk = 1.0 - smoothstep(0.0013 - aa, 0.0013 + aa, d);
+            dens = mix(dens, min(0.97, dens * 1.6 + 0.3), mk);
+          } else if (uPattern == 2) {     // сетка
+            vec2 q = uv / 0.0075; vec2 rr = vec2(q.x + q.y, q.x - q.y);
+            vec2 f = 0.5 - abs(fract(rr) - 0.5); float l = min(f.x, f.y), aa = fwidth(l) + 1e-6;
+            float mk = aa > 0.25 ? 0.24 : 1.0 - smoothstep(0.06 - aa, 0.06 + aa, l);
+            if (mk < 0.02) discard;
+            dens = mk * 0.96;
+          } else if (uPattern == 3) {     // шов сзади
+            float dist = (PI - abs(vCyl.z)) * vCyl.w, aa = fwidth(dist) + 1e-6;
+            float mk = (1.0 - smoothstep(0.0009 - aa, 0.0009 + aa, dist)) * step(0.13, vRest.y) * (1.0 - step(0.8, vRest.y));
+            dens = mix(dens, 0.97, mk);
+          }
+
+          // ---- «иней»: матовый рассеивающий слой, при растяжении уходит
+          float frost = uFrost * (1.0 - smoothstep(0.05, 0.5, vStretch));
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.62, 0.62, 0.66), frost * 0.22);
+          dens += frost * 0.05 * (1.0 - dens);
+
+          // ---- распущенная кайма у дыр: светлее и гуще
+          dens = clamp(dens + fray * 0.4, 0.0, 0.995);
+          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.55 + vec3(0.32, 0.31, 0.30), fray * 0.6);
+          if (rungCov > 0.0) { dens = 0.92 * rungCov; diffuseColor.rgb = diffuseColor.rgb * 0.7 + 0.12; }
+
+          // закон Бера: под углом луч проходит больше нитей → по краям ноги темнее
+          Ag = 1.0 - pow(1.0 - dens, 1.0 / ndv);
+          diffuseColor.a = Ag;
+
+          // ---- рельеф плетения и складки от сжатия (по цилиндрическим координатам)
+          vec3 pos = -vViewPosition;
+          vec3 dp1 = dFdx(pos), dp2 = dFdy(pos); vec2 du1 = dFdx(uv), du2 = dFdy(uv);
+          if (length(du1) + length(du2) < 0.02) {
+            vec3 p2 = cross(dp2, normal), p1 = cross(normal, dp1);
+            vec3 T = p2 * du1.x + p1 * du2.x, B = p2 * du1.y + p1 * du2.y;
+            float im = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-24)); T *= im; B *= im;
+            float fu = 6.2832 / 0.0007, fv = 6.2832 / 0.0009;
+            float fade = 1.0 - clamp(length(fwidth(uv)) * fu * 0.3, 0.0, 1.0);
+            float A = 0.000045 * fade * uWeave;
+            float sU = A * fu * cos(uv.x * fu) * sin(uv.y * fv + 1.3 * sin(uv.x * fu * 0.5));
+            float sV = A * fv * sin(uv.x * fu) * cos(uv.y * fv + 1.3 * sin(uv.x * fu * 0.5));
+            // складки: сжатие поперёк → вертикальные, вдоль → горизонтальные (как под коленом)
+            float wc = 6.2832 / 0.0055, ww = 6.2832 / 0.0042;
+            float nwob = vn3(vRest * 180.0);
+            sU += vComp.x * 0.00035 * wc * cos(uv.x * wc + nwob * 5.0) * (0.6 + 0.8 * nwob);
+            sV += vComp.y * 0.00035 * ww * cos(uv.y * ww + nwob * 5.0) * (0.6 + 0.8 * nwob);
+            normal = normalize(normal - T * sU - B * sV);
+          }
         }`)
       .replace('#include <opaque_fragment>', `
         #ifdef USE_SHEEN
@@ -605,8 +768,21 @@ function tightsMaterial() {
           vec3 tDiff = totalDiffuse;
         #endif
         vec3 tSpec = outgoingLight - tDiff;
+        // ---- блёстки: редкие волокна ловят ключевой свет
+        vec3 glint = vec3(0.0);
+        {
+          vec2 cell = floor(vCyl.xy / 0.0018);
+          float px = length(fwidth(vCyl.xy)) / 0.0018;
+          if (uGlint > 0.0 && px < 1.6 && h21(cell) > 1.0 - 0.14 * uGlint) {
+            vec3 j = vec3(h21(cell + 1.7), h21(cell + 4.3), h21(cell + 9.1)) - 0.5;
+            vec3 Ng = normalize(normal + j * 0.9);
+            vec3 H = normalize(uKeyDir + normalize(vViewPosition));
+            float spot = 1.0 - smoothstep(0.12, 0.32, length(fract(vCyl.xy / 0.0018) - 0.5));
+            glint = vec3(1.0, 0.96, 0.9) * pow(max(dot(Ng, H), 0.0), 260.0) * 28.0 * spot * (1.0 - px / 1.6) * uGlint;
+          }
+        }
         float Acov = diffuseColor.a;
-        gl_FragColor = vec4(tDiff * Acov + tSpec * mix(Acov, 1.0, uSpecKeep), Acov);`);
+        gl_FragColor = vec4(tDiff * Acov + (tSpec + glint) * mix(Acov, 1.0, uSpecKeep), Acov);`);
   };
   return m;
 }
@@ -669,7 +845,7 @@ key.shadow.mapSize.set(2048, 2048);
 key.shadow.bias = -0.0002; key.shadow.normalBias = 0.012; key.shadow.radius = 5;
 key.shadow.camera.near = 1; key.shadow.camera.far = 7;
 scene.add(key, key.target);
-const rim = new THREE.DirectionalLight(0xbcd2ff, 2.6); rim.position.set(-1.8, 1.2, -2.2); scene.add(rim);
+const rim = new THREE.DirectionalLight(0xbcd2ff, 1.9); rim.position.set(-1.8, 1.2, -2.2); scene.add(rim);
 const rim2 = new THREE.DirectionalLight(0xffcfa8, 1.8); rim2.position.set(2.0, 0.7, -1.4); scene.add(rim2);
 const fill = new THREE.DirectionalLight(0xfff2e6, 0.35); fill.position.set(-1.5, 0.8, 2.0); scene.add(fill);
 scene.add(new THREE.HemisphereLight(0x8a8fa0, 0x1a1410, 0.12));
@@ -716,11 +892,10 @@ const COLORS = [
   { name: 'бордо', c: 0x3a0812, sheen: 0xc07080 },
   { name: 'белые', c: 0xeeebe6, sheen: 0xffffff },
 ];
-const settings = { mode: 'pull', denier: 30, strength: 1, color: 0, skirt: true };
+const settings = { mode: 'pull', denier: 30, strength: 1, color: 0, skirt: true, pattern: 0, glint: 0.2, frost: 0.3 };
 
 const skinMat = skinMaterial();
 const tMat = tightsMaterial();
-const rungMat = new THREE.LineBasicMaterial({ color: 0x111114, transparent: true, opacity: 0.85 });
 let skin, tights, skirt, sweater, M;
 
 async function init() {
@@ -749,18 +924,18 @@ async function init() {
   // дать колготкам «сесть» (без разрывов)
   tights.tearMul = 1e9;
   for (let i = 0; i < 60; i++) step();
-  tights.tearMul = settings.strength; settled = true;
+  tights.tearMul = settings.strength; tights.captureBase(); settled = true;
   document.getElementById('loading').classList.add('hide');
   requestAnimationFrame(loop);
 }
 
 function newTights() {
-  if (tights) { scene.remove(tights.mesh, tights.rungMesh); tights.geometry.dispose(); }
-  tights = new Tights(M, skin, tMat, rungMat);
+  if (tights) { scene.remove(tights.mesh); tights.geometry.dispose(); }
+  tights = new Tights(M, skin, tMat);
   tights.tearMul = settings.strength;
-  scene.add(tights.mesh, tights.rungMesh);
+  scene.add(tights.mesh);
   skin.dent.fill(0); skin.vel.fill(0);
-  if (settled) { tights.tearMul = 1e9; for (let i = 0; i < 40; i++) step(); tights.tearMul = settings.strength; }
+  if (settled) { tights.tearMul = 1e9; for (let i = 0; i < 40; i++) step(); tights.tearMul = settings.strength; tights.captureBase(); }
 }
 let settled = false;
 
@@ -770,7 +945,6 @@ function applyLook() {
   const c = COLORS[settings.color];
   tMat.color.setHex(c.c);
   tMat.sheenColor.setHex(c.sheen).multiplyScalar(0.35 + 0.5 * (1 - dens));
-  rungMat.color.setHex(c.c).multiplyScalar(1.4);
   if (skirt) skirt.visible = settings.skirt;
 }
 
@@ -786,6 +960,13 @@ $('#den').addEventListener('input', (e) => { settings.denier = +e.target.value; 
 $('#str').addEventListener('input', (e) => { settings.strength = +e.target.value; $('#strv').textContent = (+e.target.value).toFixed(1); if (tights) tights.tearMul = settings.strength; });
 $('#skirt').addEventListener('change', (e) => { settings.skirt = e.target.checked; applyLook(); });
 $('#reset').addEventListener('click', () => newTights());
+const U = () => tMat.userData.uniforms;
+document.querySelectorAll('[data-pat]').forEach(b => b.addEventListener('click', () => {
+  settings.pattern = +b.dataset.pat; U().uPattern.value = settings.pattern;
+  document.querySelectorAll('[data-pat]').forEach(x => x.classList.toggle('on', x === b));
+}));
+$('#glint').addEventListener('input', (e) => { settings.glint = +e.target.value; U().uGlint.value = settings.glint; });
+$('#frost').addEventListener('input', (e) => { settings.frost = +e.target.value; U().uFrost.value = settings.frost; });
 $('#panelToggle').addEventListener('click', () => $('#panel').classList.toggle('open'));
 if (!isMobile) $('#panel').classList.add('open');
 COLORS.forEach((c, i) => {
@@ -869,6 +1050,7 @@ function step() {
   skin.step(DT);
 }
 
+const keyDir = tMat.userData.uniforms.uKeyDir.value;
 const stats = $('#stats');
 let fc = 0, acc = 0, last = performance.now();
 function loop(now) {
@@ -876,6 +1058,7 @@ function loop(now) {
   step();
   const ms = performance.now() - t0;
   controls.update();
+  keyDir.subVectors(key.position, key.target.position).normalize().transformDirection(camera.matrixWorldInverse);
   composer.render();
   fc++; acc += ms;
   if (now - last > 1000) {

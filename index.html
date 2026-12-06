@@ -43,6 +43,10 @@
   .sw.on { box-shadow: 0 0 0 2px #1b1915, 0 0 0 4px var(--acc); }
   .toggle { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; color: var(--mut); }
   .toggle input { accent-color: var(--acc); width: 16px; height: 16px; }
+  .seg { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; background: rgba(255,255,255,0.05); border-radius: 10px; padding: 3px; }
+  .seg button { all: unset; text-align: center; font-size: 11.5px; padding: 6px 0; border-radius: 8px; color: var(--mut); cursor: pointer; }
+  .seg button.on { background: rgba(217,179,140,0.18); color: var(--acc); }
+  #panel { max-height: calc(100vh - 32px); overflow-y: auto; }
   #reset { all: unset; display: block; text-align: center; width: 100%; padding: 11px 0; margin-top: 6px; border-radius: 12px; cursor: pointer;
     background: rgba(217,179,140,0.14); color: var(--acc); font-size: 13px; font-weight: 600; }
   #reset:hover { background: rgba(217,179,140,0.22); }
@@ -81,6 +85,9 @@
   <div class="row"><label>Плотность <b><span id="denv">30</span> den</b></label><input type="range" id="den" min="8" max="120" value="30"></div>
   <div class="row"><label>Прочность <b><span id="strv">1.0</span>×</b></label><input type="range" id="str" min="0.4" max="3" step="0.05" value="1"></div>
   <div class="row"><label>Цвет</label><div id="colors"></div></div>
+  <div class="row"><label>Узор</label><div class="seg"><button data-pat="0" class="on">Гладкие</button><button data-pat="1">Горошек</button><button data-pat="2">Сетка</button><button data-pat="3">Шов</button></div></div>
+  <div class="row"><label>Блеск волокон</label><input type="range" id="glint" min="0" max="1" step="0.01" value="0.2"></div>
+  <div class="row"><label>Матовость</label><input type="range" id="frost" min="0" max="1" step="0.01" value="0.3"></div>
   <div class="row toggle"><span>Юбка</span><input type="checkbox" id="skirt" checked></div>
   <button id="reset">Новая пара</button>
 </div>
