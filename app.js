@@ -1,429 +1,471 @@
-// Tights Physics — XPBD-ткань с разрывами и стрелками + мягкие ноги.
-// Всё в метрах. Ось Y вверх, перед ноги смотрит в +Z.
+// Tights Physics v2
+// Модель: MakeHuman base mesh (CC0) + морфы «взрослая женщина», запечено в assets/model.bin.
+// Колготки: XPBD на CPU, нелинейно-эластичный нейлон, предрастяжение, трение о кожу,
+// разрывы, стрелки с «перемычками» нитей, мягкая кожа под давлением ткани.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
-// ======================================================================
-// Параметры
-// ======================================================================
+const isMobile = matchMedia('(pointer: coarse)').matches || innerWidth < 700;
+
+// ============================================================================
+// Параметры физики
+// ============================================================================
 const DT = 1 / 60;
-let SUB = 10;                   // сабстепы XPBD за кадр (подстраивается под устройство)
-const GRAVITY = -9.8;
-
-// Нога
-const LEG_Y0 = -0.02, LEG_Y1 = 0.95;
-const NY = 120, NA = 64;        // сетка поверхности ноги (по высоте × по кругу)
-const SKIN_K = 900;             // упругость мягких тканей (≈5 Гц колебания)
-const SKIN_C = 10;              // демпфирование (низкое, чтобы был «джиггл»)
-const PRESS_K = 0.6;            // давление колготок → вмятина
-const DENT_MIN = -0.012, DENT_MAX = 0.03;
-
-// Колготки
-const NU = 40, NV = 76;         // частицы по кругу × по высоте
-const CL_Y0 = 0.015, CL_Y1 = 0.80;
-const MARGIN = 0.0022;          // толщина ткани / зазор до кожи
-const FRICTION = 0.6;
-const FIT_COURSE = 0.9;         // предрастяжение поперёк (колготки меньше ноги)
-const FIT_BAND = 0.82;          // резинка сверху — туже
-const FIT_WALE = 0.97;
+let SUB = isMobile ? 6 : 10;
+// масса частицы в солвере условная (=1), реальная ~4 мг → гравитация почти не влияет на натянутый нейлон
+const GRAVITY = -0.03;
+const MARGIN = 0.0016;          // толщина нейлона над кожей
+const FRICTION = 0.35;          // трение нейлон/кожа за сабстеп
+const DAMP = 0.997;
 
 // Типы связей
-const T_COURSE = 0, T_WALE = 1, T_SHEAR = 2, T_BENDC = 3, T_BENDW = 4;
-// XPBD: compliance при нулевой деформации; нелинейность: α = α0 / (1 + K·ε²)
-// (нейлон сначала тянется легко, потом резко «упирается»)
-const ALPHA0 = [1e-5, 4e-6, 4e-5, 3e-4, 3e-4];
-const ALPHA_COMP = [1e-4, 1e-4, 1e-4, 3e-4, 3e-4]; // на сжатие почти не сопротивляется → складки
-const KNL = [300, 300, 50, 0, 0];
+const COURSE = 0, WALE = 1, SHEAR = 2, BEND = 3, RUNG = 4;
+// XPBD compliance при ε=0 и нелинейное «запирание» α = α0/(1+K·ε²):
+// нейлон с эластаном тянется очень легко, а к ~100–150% резко твердеет.
+const A0 = [2.0e-5, 1.0e-5, 6.0e-5, 6.0e-4, 2.0e-4];
+const KNL = [60, 60, 20, 0, 0];
+const ACOMP = [4.0e-4, 4.0e-4, 4.0e-4, 6.0e-4, 1];
+const PRE_COURSE = 0.88, PRE_WALE = 0.99, PRE_BAND = 0.8;
 
-// ======================================================================
-// Форма ноги
-// ======================================================================
-const KEYS = [
-  [-0.02, 0.034], [0.03, 0.034], [0.10, 0.038], [0.20, 0.049], [0.28, 0.053],
-  [0.37, 0.046], [0.45, 0.045], [0.50, 0.047], [0.58, 0.054], [0.70, 0.065],
-  [0.82, 0.075], [0.95, 0.084],
-];
-function baseR(y) {
-  const n = KEYS.length;
-  if (y <= KEYS[0][0]) return KEYS[0][1];
-  if (y >= KEYS[n - 1][0]) return KEYS[n - 1][1];
-  let k = 0;
-  while (k < n - 2 && y > KEYS[k + 1][0]) k++;
-  const t = (y - KEYS[k][0]) / (KEYS[k + 1][0] - KEYS[k][0]);
-  const p0 = KEYS[Math.max(k - 1, 0)][1], p1 = KEYS[k][1], p2 = KEYS[k + 1][1], p3 = KEYS[Math.min(k + 2, n - 1)][1];
-  const t2 = t * t, t3 = t2 * t;
-  return 0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+// Кожа
+const SKIN_K = 1100, SKIN_C = 14, SKIN_PRESS = 14;   // вмятина от резинки/ткани ≈ 1–2 мм
+
+// ============================================================================
+// Загрузка модели
+// ============================================================================
+async function loadModel(url) {
+  const buf = await (await fetch(url)).arrayBuffer();
+  const hl = new DataView(buf).getUint32(0, true);
+  const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl)));
+  const base = 4 + hl;
+  const get = (k) => {
+    const e = head[k];
+    const C = e.t === '<f4' ? Float32Array : Uint32Array;
+    return new C(buf, base + e.off, e.n).slice();
+  };
+  const out = {};
+  for (const k in head) out[k] = get(k);
+  return out;
 }
-const gauss = (y, m, s) => Math.exp(-(((y - m) / s) ** 2));
-const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
-function legShapeR(y, th) {
-  let r = baseR(y);
-  const c = Math.cos(th), s = Math.sin(th);
-  r /= Math.sqrt((s / 1.05) ** 2 + (c / 0.95) ** 2);          // слегка овальное сечение
-  const back = Math.max(0, -c), front = Math.max(0, c);
-  r *= 1 + 0.16 * gauss(y, 0.27, 0.09) * back ** 1.5;         // икра
-  r *= 1 + 0.07 * gauss(y, 0.47, 0.03) * front * front;       // колено
-  r *= 1 - 0.04 * gauss(y, 0.17, 0.12) * front * front;       // плоская голень
-  return r;
+function buildAdjacency(n, tri) {
+  const sets = Array.from({ length: n }, () => new Set());
+  for (let i = 0; i < tri.length; i += 3) {
+    const a = tri[i], b = tri[i + 1], c = tri[i + 2];
+    sets[a].add(b); sets[a].add(c); sets[b].add(a); sets[b].add(c); sets[c].add(a); sets[c].add(b);
+  }
+  const start = new Uint32Array(n + 1);
+  for (let i = 0; i < n; i++) start[i + 1] = start[i] + sets[i].size;
+  const list = new Uint32Array(start[n]);
+  for (let i = 0; i < n; i++) { let k = start[i]; for (const j of sets[i]) list[k++] = j; }
+  return { start, list };
 }
-const legCX = (y, side) => side * (0.082 + 0.022 * smooth(0.45, 0.95, y));
-const legCZ = (y) => 0.006 * gauss(y, 0.47, 0.06) - 0.012 * smooth(0.7, 0.95, y);
 
-// ======================================================================
-// Мягкая нога: поверхность = R0(y,θ) − вмятина(y,θ), вмятина — сетка осцилляторов
-// ======================================================================
-class Leg {
-  constructor(side, material) {
-    this.side = side;
-    const N = NY * NA;
-    this.cx = new Float32Array(NY); this.cz = new Float32Array(NY);
-    this.R0 = new Float32Array(N); this.surf = new Float32Array(N);
-    this.dent = new Float32Array(N); this.vel = new Float32Array(N);
-    this.force = new Float32Array(N); this.wsum = new Float32Array(N);
-    this.grab = new Float32Array(N); this.tmp = new Float32Array(N);
-    for (let yi = 0; yi < NY; yi++) {
-      const y = LEG_Y0 + (LEG_Y1 - LEG_Y0) * yi / (NY - 1);
-      this.cx[yi] = legCX(y, side); this.cz[yi] = legCZ(y);
-      for (let ai = 0; ai < NA; ai++) this.R0[yi * NA + ai] = legShapeR(y, ai / NA * Math.PI * 2);
-    }
-    this.surf.set(this.R0);
-
-    // меш (шов продублирован для нормалей)
-    const vc = NY * (NA + 1);
-    this.positions = new Float32Array(vc * 3);
-    const idx = [];
-    for (let yi = 0; yi < NY - 1; yi++) for (let ai = 0; ai < NA; ai++) {
-      const a = yi * (NA + 1) + ai, b = a + 1, c = b + NA + 1, d = a + NA + 1;
-      idx.push(a, b, c, a, c, d);
-    }
+// ============================================================================
+// Кожа: тело с мягкими «вмятинами» вдоль нормали
+// ============================================================================
+class Skin {
+  constructor(P, I, material) {
+    this.n = P.length / 3;
+    this.rest = P.slice();
+    this.pos = P;
     const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(this.positions, 3));
-    g.setIndex(idx);
+    g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
+    g.setIndex(new THREE.BufferAttribute(I, 1));
+    g.computeVertexNormals();
+    this.restN = g.attributes.normal.array.slice();
     this.geometry = g;
-    this.updateMesh();
-    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(side * 0.1, 0.45, 0), 0.7);
+    this.adj = buildAdjacency(this.n, I);
+    this.dent = new Float32Array(this.n);
+    this.vel = new Float32Array(this.n);
+    this.force = new Float32Array(this.n);
+    this.fcount = new Float32Array(this.n);
+    this.grab = new Float32Array(this.n);
+    this.tmp = new Float32Array(this.n);
+    // активная (мягкая) зона — ноги и бёдра
+    const act = [];
+    for (let i = 0; i < this.n; i++) if (P[i * 3 + 1] < 1.08) act.push(i);
+    this.active = Uint32Array.from(act);
+    this.addSkinColor();
     this.mesh = new THREE.Mesh(g, material);
     this.mesh.castShadow = true; this.mesh.receiveShadow = true;
-    this.mesh.userData.leg = this;
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0.7, 0), 1.0);
   }
 
-  // Найти точку поверхности под (px,py,pz). Результат в полях q*.
-  surfaceAt(px, py, pz) {
-    let fy = (py - LEG_Y0) / (LEG_Y1 - LEG_Y0) * (NY - 1);
-    if (fy < 0) fy = 0; else if (fy > NY - 1.001) fy = NY - 1.001;
-    const y0 = fy | 0, ty = fy - y0;
-    const cx = this.cx[y0] + (this.cx[y0 + 1] - this.cx[y0]) * ty;
-    const cz = this.cz[y0] + (this.cz[y0 + 1] - this.cz[y0]) * ty;
-    const dx = px - cx, dz = pz - cz;
-    let fa = Math.atan2(dx, dz) / (Math.PI * 2) * NA;
-    if (fa < 0) fa += NA;
-    let a0 = fa | 0; const ta = fa - a0; a0 %= NA; const a1 = (a0 + 1) % NA;
-    const s = this.surf, r0 = y0 * NA, r1 = r0 + NA;
-    const r = (s[r0 + a0] * (1 - ta) + s[r0 + a1] * ta) * (1 - ty) + (s[r1 + a0] * (1 - ta) + s[r1 + a1] * ta) * ty;
-    this.qcx = cx; this.qcz = cz; this.qdx = dx; this.qdz = dz; this.qr = r; this.qfy = fy; this.qfa = fa;
+  // лёгкая неоднородность цвета: колени, щиколотки, ступни чуть розовее
+  addSkinColor() {
+    const c = new Float32Array(this.n * 3), P = this.rest, N = this.restN;
+    const g = (y, m, s) => Math.exp(-(((y - m) / s) ** 2));
+    for (let i = 0; i < this.n; i++) {
+      const y = P[i * 3 + 1], front = Math.max(0, N[i * 3 + 2]);
+      const red = 0.10 * g(y, 0.47, 0.035) * front + 0.07 * g(y, 0.07, 0.05) + 0.05 * g(y, 0.02, 0.03);
+      const n = (Math.sin(P[i * 3] * 91.3 + P[i * 3 + 1] * 47.1) * Math.sin(P[i * 3 + 2] * 77.7 + P[i * 3 + 1] * 23.9)) * 0.015;
+      c[i * 3] = 1 + n; c[i * 3 + 1] = 1 - red * 0.9 + n; c[i * 3 + 2] = 1 - red + n;
+    }
+    this.geometry.setAttribute('color', new THREE.BufferAttribute(c, 3));
   }
 
-  splat(fy, fa, value, arr, wArr) {
-    const y0 = fy | 0, ty = fy - y0; let a0 = fa | 0; const ta = fa - a0; a0 %= NA; const a1 = (a0 + 1) % NA;
-    const r0 = y0 * NA, r1 = Math.min(y0 + 1, NY - 1) * NA;
-    const w00 = (1 - ty) * (1 - ta), w01 = (1 - ty) * ta, w10 = ty * (1 - ta), w11 = ty * ta;
-    arr[r0 + a0] += value * w00; arr[r0 + a1] += value * w01; arr[r1 + a0] += value * w10; arr[r1 + a1] += value * w11;
-    if (wArr) { wArr[r0 + a0] += w00; wArr[r0 + a1] += w01; wArr[r1 + a0] += w10; wArr[r1 + a1] += w11; }
-  }
-
-  // палец давит в точку (fy,fa) на глубину depth
-  press(fy, fa, depth) {
-    const RAD = 3.2;
-    const yc = Math.round(fy), ac = Math.round(fa);
-    for (let dy = -6; dy <= 6; dy++) for (let da = -6; da <= 6; da++) {
-      const yi = yc + dy; if (yi < 0 || yi >= NY) continue;
-      const ai = ((ac + da) % NA + NA) % NA;
-      const d2 = (yi - fy) ** 2 + (ac + da - fa) ** 2;
-      const g = Math.exp(-d2 / (2 * RAD * RAD));
-      if (g < 0.02) continue;
-      const c = yi * NA + ai;
-      this.grab[c] += 3000 * (depth * g - this.dent[c]) * g;
+  press(center, depth, radius) {
+    const P = this.rest, cx = center.x, cy = center.y, cz = center.z;
+    for (const i of this.active) {
+      const d2 = (P[i * 3] - cx) ** 2 + (P[i * 3 + 1] - cy) ** 2 + (P[i * 3 + 2] - cz) ** 2;
+      if (d2 > radius * radius * 4) continue;
+      const g = Math.exp(-d2 / (radius * radius));
+      this.grab[i] += 4000 * (depth * g - this.dent[i]) * g;
     }
   }
 
   step(dt) {
-    const N = NY * NA, d = this.dent, v = this.vel;
-    for (let c = 0; c < N; c++) {
-      const F = this.force[c] / Math.max(this.wsum[c], 1);
-      const acc = F + this.grab[c] - SKIN_K * d[c] - SKIN_C * v[c];
-      v[c] += acc * dt;
-      d[c] += v[c] * dt;
-      if (d[c] < DENT_MIN) { d[c] = DENT_MIN; v[c] = 0; } else if (d[c] > DENT_MAX) { d[c] = DENT_MAX; v[c] = 0; }
+    const d = this.dent, v = this.vel, f = this.force, fc = this.fcount, gb = this.grab, A = this.active;
+    for (let k = 0; k < A.length; k++) {
+      const i = A[k];
+      const F = (fc[i] > 0 ? f[i] / fc[i] : 0) + gb[i];
+      v[i] += (F - SKIN_K * d[i] - SKIN_C * v[i]) * dt;
+      d[i] += v[i] * dt;
+      if (d[i] > 0.03) { d[i] = 0.03; v[i] = 0; } else if (d[i] < -0.008) { d[i] = -0.008; v[i] = 0; }
     }
-    // диффузия: мягкие ткани тянут соседей
-    const t = this.tmp;
-    for (let yi = 0; yi < NY; yi++) for (let ai = 0; ai < NA; ai++) {
-      const c = yi * NA + ai;
-      const up = yi < NY - 1 ? d[c + NA] : d[c], dn = yi > 0 ? d[c - NA] : d[c];
-      const l = d[yi * NA + (ai + NA - 1) % NA], r = d[yi * NA + (ai + 1) % NA];
-      t[c] = d[c] + 0.12 * (up + dn + l + r - 4 * d[c]);
+    // мягкие ткани тянут соседей (Лаплас)
+    const { start, list } = this.adj, t = this.tmp;
+    for (let k = 0; k < A.length; k++) {
+      const i = A[k]; let s = 0; const a = start[i], b = start[i + 1];
+      for (let j = a; j < b; j++) s += d[list[j]];
+      t[i] = d[i] + 0.35 * (s / (b - a) - d[i]);
     }
-    d.set(t);
-    for (let c = 0; c < N; c++) this.surf[c] = this.R0[c] - d[c];
-    this.force.fill(0); this.wsum.fill(0); this.grab.fill(0);
-  }
-
-  updateMesh() {
-    const p = this.positions;
-    for (let yi = 0; yi < NY; yi++) {
-      const y = LEG_Y0 + (LEG_Y1 - LEG_Y0) * yi / (NY - 1);
-      for (let ai = 0; ai <= NA; ai++) {
-        const th = ai / NA * Math.PI * 2, r = this.surf[yi * NA + (ai % NA)];
-        const k = (yi * (NA + 1) + ai) * 3;
-        p[k] = this.cx[yi] + Math.sin(th) * r; p[k + 1] = y; p[k + 2] = this.cz[yi] + Math.cos(th) * r;
-      }
+    for (let k = 0; k < A.length; k++) d[A[k]] = t[A[k]];
+    f.fill(0); fc.fill(0); gb.fill(0);
+    const P = this.pos, R = this.rest, N = this.restN;
+    for (let k = 0; k < A.length; k++) {
+      const i = A[k], i3 = i * 3;
+      P[i3] = R[i3] - N[i3] * d[i]; P[i3 + 1] = R[i3 + 1] - N[i3 + 1] * d[i]; P[i3 + 2] = R[i3 + 2] - N[i3 + 2] * d[i];
     }
-    const g = this.geometry;
-    g.attributes.position.needsUpdate = true;
-    g.computeVertexNormals();
-    const n = g.attributes.normal.array; // склеить нормали на шве
-    for (let yi = 0; yi < NY; yi++) {
-      const a = yi * (NA + 1) * 3, b = (yi * (NA + 1) + NA) * 3;
-      for (let q = 0; q < 3; q++) { const m = (n[a + q] + n[b + q]) * 0.5; n[a + q] = m; n[b + q] = m; }
-    }
+    this.geometry.attributes.position.needsUpdate = true;
+    this.geometry.computeVertexNormals();
   }
 }
 
-// ======================================================================
-// Колготки: трубка из частиц, XPBD, разрывы и стрелки
-// ======================================================================
-const id = (i, j) => j * NU + ((i % NU) + NU) % NU;
-const reinforced = (j) => j <= 2 || j >= NV - 5;
-
+// ============================================================================
+// Колготки
+// ============================================================================
 class Tights {
-  constructor(leg, material) {
-    this.leg = leg;
-    const n = NU * NV;
-    this.n = n;
-    this.pos = new Float32Array(n * 3); this.prev = new Float32Array(n * 3); this.vel = new Float32Array(n * 3);
-    this.invMass = new Float32Array(n); this.grabbed = new Uint8Array(n); this.contact = new Uint8Array(n);
-    this.courseStrain = new Float32Array(n); this.stretch = new Float32Array(n);
+  constructor(M, skin, material, rungMaterial) {
+    this.skin = skin;
+    const R = M.tightsP, Q = M.tightsQ;
+    const n = R.length / 3, nq = Q.length / 4;
+    this.n = n; this.nq = nq; this.Q = Q;
+    this.rest = R.slice();
+    this.pos = R.slice(); this.prev = R.slice(); this.vel = new Float32Array(n * 3);
+    this.skinIdx = M.tightsSkin.slice();
+    this.invMass = new Float32Array(n).fill(1);
+    this.grabbed = new Uint8Array(n);
+    this.contact = new Uint8Array(n);
+    this.stretch = new Float32Array(n); this.damage = new Float32Array(n); this.cstrain = new Float32Array(n);
     this.grabTarget = new Float32Array(n * 3); this.grabPrev = new Float32Array(n * 3);
-
-    for (let j = 0; j < NV; j++) {
-      const y = CL_Y0 + (CL_Y1 - CL_Y0) * j / (NV - 1);
-      for (let i = 0; i < NU; i++) {
-        const th = i / NU * Math.PI * 2, k = id(i, j);
-        const fy = Math.min(NY - 1.001, (y - LEG_Y0) / (LEG_Y1 - LEG_Y0) * (NY - 1));
-        const y0 = fy | 0, ty = fy - y0;
-        const cx = leg.cx[y0] * (1 - ty) + leg.cx[y0 + 1] * ty, cz = leg.cz[y0] * (1 - ty) + leg.cz[y0 + 1] * ty;
-        const r = legShapeR(y, th) + MARGIN;
-        this.pos[k * 3] = cx + Math.sin(th) * r; this.pos[k * 3 + 1] = y; this.pos[k * 3 + 2] = cz + Math.cos(th) * r;
-        this.invMass[k] = (j === 0 || j === NV - 1) ? 0 : 1;
-      }
-    }
-    this.prev.set(this.pos);
-
-    // --- связи
-    const ea = [], eb = [], rest = [], type = [], thr = [], ei = [], ej = [];
-    const P = this.pos;
-    const dist = (a, b) => Math.hypot(P[a * 3] - P[b * 3], P[a * 3 + 1] - P[b * 3 + 1], P[a * 3 + 2] - P[b * 3 + 2]);
-    const add = (a, b, t, fit, th, i, j) => { ea.push(a); eb.push(b); rest.push(dist(a, b) * fit); type.push(t); thr.push(th); ei.push(i); ej.push(j); return ea.length - 1; };
-    const rnd = () => Math.random();
-    this.courseIdx = new Int32Array(n).fill(-1); this.waleIdx = new Int32Array(n).fill(-1);
-    this.cbIdx = new Int32Array(n).fill(-1); this.wbIdx = new Int32Array(n).fill(-1);
-    this.shA = new Int32Array(n).fill(-1); this.shB = new Int32Array(n).fill(-1);
-    for (let j = 0; j < NV; j++) for (let i = 0; i < NU; i++) {
-      const k = id(i, j), rf = reinforced(j) ? 3 : 1;
-      const fitC = j >= NV - 4 ? FIT_BAND : FIT_COURSE;
-      this.courseIdx[k] = add(k, id(i + 1, j), T_COURSE, fitC, (0.9 + 0.5 * rnd()) * rf, i, j);
-      if (j < NV - 1) {
-        this.waleIdx[k] = add(k, id(i, j + 1), T_WALE, FIT_WALE, (1.3 + 0.5 * rnd()) * rf, i, j);
-        this.shA[k] = add(k, id(i + 1, j + 1), T_SHEAR, 0.935, Infinity, i, j);
-        this.shB[k] = add(id(i + 1, j), id(i, j + 1), T_SHEAR, 0.935, Infinity, i, j);
-      }
-      if (j < NV - 2) this.wbIdx[k] = add(k, id(i, j + 2), T_BENDW, FIT_WALE, Infinity, i, j);
-    }
-    const E = ea.length;
-    this.E = E;
-    this.ea = Int32Array.from(ea); this.eb = Int32Array.from(eb); this.rest = Float32Array.from(rest);
-    this.type = Uint8Array.from(type); this.thr = Float32Array.from(thr);
-    this.ei = Int16Array.from(ei); this.ej = Int16Array.from(ej);
-    this.alive = new Uint8Array(E).fill(1);
-    this.a0 = Float32Array.from(type, t => ALPHA0[t]);
-    this.knl = Float32Array.from(type, t => KNL[t]);
-    this.ac = Float32Array.from(type, t => ALPHA_COMP[t]);
-    this.torn = new Uint8Array(n);
-    this.fronts = [];
     this.tearMul = 1;
-    this.brokenCount = 0;
+    let topY = -1; for (let i = 0; i < n; i++) topY = Math.max(topY, R[i * 3 + 1]);
+    this.topY = topY;
 
-    // --- меш
+    // --- рёбра квадов
+    const key = (a, b) => (a < b ? a * n + b : b * n + a);
+    const emap = new Map();
+    const ea = [], eb = [], eq0 = [], eq1 = [];
+    const qe = new Int32Array(nq * 4);
+    for (let q = 0; q < nq; q++) for (let s = 0; s < 4; s++) {
+      const a = Q[q * 4 + s], b = Q[q * 4 + (s + 1) % 4], k = key(a, b);
+      let e = emap.get(k);
+      if (e === undefined) { e = ea.length; emap.set(k, e); ea.push(a); eb.push(b); eq0.push(q); eq1.push(-1); }
+      else eq1[e] = q;
+      qe[q * 4 + s] = e;
+    }
+    const nStruct = ea.length;
+    this.qe = qe; this.eq0 = Int32Array.from(eq0); this.eq1 = Int32Array.from(eq1);
+    // граница = резинка сверху → закреплена
+    for (let e = 0; e < nStruct; e++) if (eq1[e] < 0) { this.invMass[ea[e]] = 0; this.invMass[eb[e]] = 0; }
+    // стопы зафиксированы на ноге (обувь/пол не симулируем)
+    for (let i = 0; i < n; i++) if (R[i * 3 + 1] < 0.12) this.invMass[i] = 0;
+
+    // диагонали
+    const qd = new Int32Array(nq * 2);
+    for (let q = 0; q < nq; q++) {
+      qd[q * 2] = ea.length; ea.push(Q[q * 4]); eb.push(Q[q * 4 + 2]);
+      qd[q * 2 + 1] = ea.length; ea.push(Q[q * 4 + 1]); eb.push(Q[q * 4 + 3]);
+    }
+    this.qd = qd;
+    // изгиб: через каждое внутреннее ребро соединяем «дальние» вершины соседних квадов
+    const other = (q, a, b) => { for (let s = 0; s < 4; s++) { const v = Q[q * 4 + s]; if (v === a) { const p = Q[q * 4 + (s + 3) % 4], nx = Q[q * 4 + (s + 1) % 4]; return p === b ? nx : p; } } return -1; };
+    const bendSeen = new Set(), qb = Array.from({ length: nq }, () => []);
+    for (let e = 0; e < nStruct; e++) {
+      const q0 = eq0[e], q1 = eq1[e]; if (q1 < 0) continue;
+      for (const [a, b] of [[ea[e], eb[e]], [eb[e], ea[e]]]) {
+        const d0 = other(q0, a, b), d1 = other(q1, a, b);
+        if (d0 < 0 || d1 < 0 || d0 === d1) continue;
+        const k = key(d0, d1); if (bendSeen.has(k)) continue; bendSeen.add(k);
+        const id = ea.length; ea.push(d0); eb.push(d1); qb[q0].push(id); qb[q1].push(id);
+      }
+    }
+    this.qb = qb;
+    const E = ea.length; this.E = E; this.nStruct = nStruct;
+    this.ea = Int32Array.from(ea); this.eb = Int32Array.from(eb);
+    this.type = new Uint8Array(E); this.rest = new Float32Array(E); this.thr = new Float32Array(E);
+    this.a0 = new Float32Array(E); this.knl = new Float32Array(E); this.ac = new Float32Array(E);
+    this.alive = new Uint8Array(E).fill(1);
+    this.band = new Uint8Array(E);
+    const P = this.pos;
+    for (let e = 0; e < E; e++) {
+      const a = this.ea[e] * 3, b = this.eb[e] * 3;
+      const dx = P[a] - P[b], dy = P[a + 1] - P[b + 1], dz = P[a + 2] - P[b + 2];
+      const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      const ymax = Math.max(P[a + 1], P[b + 1]);
+      const band = ymax > topY - 0.035;
+      const toe = Math.min(P[a + 1], P[b + 1]) < 0.21;   // стопа и щиколотка: усиленная зона
+      let t, fit;
+      if (e < nStruct) {
+        t = Math.abs(dy) / len > 0.55 ? WALE : COURSE;
+        fit = t === COURSE ? (band ? PRE_BAND : toe ? 0.97 : PRE_COURSE) : (toe ? 1.0 : PRE_WALE);
+      } else if (e < nStruct + nq * 2) { t = SHEAR; fit = 0.92; }
+      else { t = BEND; fit = 0.93; }
+      this.type[e] = t; this.rest[e] = len * fit;
+      this.a0[e] = A0[t]; this.knl[e] = KNL[t]; this.ac[e] = ACOMP[t];
+      const r = Math.random();
+      this.thr[e] = t === COURSE ? 1.0 + 0.6 * r : t === WALE ? 1.3 + 0.7 * r : Infinity;
+      if (band) this.thr[e] *= 3;
+      if (toe) this.thr[e] = Infinity;
+      this.band[e] = band || toe ? 1 : 0;
+    }
+    // ребра, инцидентные вершине (для деформации/повреждений)
+    const cnt = new Uint32Array(n + 1);
+    for (let e = 0; e < nStruct; e++) { cnt[this.ea[e] + 1]++; cnt[this.eb[e] + 1]++; }
+    for (let i = 0; i < n; i++) cnt[i + 1] += cnt[i];
+    const fill = cnt.slice(0, n), vlist = new Uint32Array(cnt[n]);
+    for (let e = 0; e < nStruct; e++) { vlist[fill[this.ea[e]]++] = e; vlist[fill[this.eb[e]]++] = e; }
+    this.vStart = cnt; this.vEdges = vlist;
+
+    this.torn = new Uint8Array(nq);
+    this.fronts = [];
+    this.rungs = [];
+    this.broken = 0;
+
+    // --- геометрия
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
     g.setAttribute('aStretch', new THREE.BufferAttribute(this.stretch, 1));
-    g.setIndex(new THREE.BufferAttribute(new Uint32Array(n * 6), 1));
-    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(leg.side * 0.1, 0.45, 0), 0.9);
+    g.setAttribute('aDamage', new THREE.BufferAttribute(this.damage, 1));
+    g.setAttribute('aRest', new THREE.BufferAttribute(R.slice(), 3));
+    g.setIndex(new THREE.BufferAttribute(new Uint32Array(nq * 6), 1));
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0.6, 0), 1.2);
     this.geometry = g;
-    this.dirty = true;
-    this.rebuildIndex();
+    this.dirty = true; this.rebuildIndex();
     this.mesh = new THREE.Mesh(g, material);
     this.mesh.renderOrder = 2;
     this.mesh.userData.tights = this;
+
+    const rg = new THREE.BufferGeometry();
+    rg.setAttribute('position', g.attributes.position);
+    rg.setIndex(new THREE.BufferAttribute(new Uint32Array(20000), 1));
+    rg.setDrawRange(0, 0);
+    rg.boundingSphere = g.boundingSphere;
+    this.rungGeo = rg;
+    this.rungMesh = new THREE.LineSegments(rg, rungMaterial);
+    this.rungMesh.renderOrder = 3;
+    this.rungsDirty = false;
+
+    this.updateStretch();
   }
 
   rebuildIndex() {
-    const ix = this.geometry.index.array; let c = 0;
-    for (let j = 0; j < NV - 1; j++) for (let i = 0; i < NU; i++) {
-      if (this.torn[id(i, j)]) continue;
-      const a = id(i, j), b = id(i + 1, j), cc = id(i + 1, j + 1), d = id(i, j + 1);
+    const ix = this.geometry.index.array, Q = this.Q; let c = 0;
+    for (let q = 0; q < this.nq; q++) {
+      if (this.torn[q]) continue;
+      const a = Q[q * 4], b = Q[q * 4 + 1], cc = Q[q * 4 + 2], d = Q[q * 4 + 3];
       ix[c++] = a; ix[c++] = b; ix[c++] = cc; ix[c++] = a; ix[c++] = cc; ix[c++] = d;
     }
     this.geometry.setDrawRange(0, c);
     this.geometry.index.needsUpdate = true;
     this.dirty = false;
   }
+  rebuildRungs() {
+    const ix = this.rungGeo.index.array; let c = 0;
+    for (const e of this.rungs) { if (!this.alive[e] || c > ix.length - 2) continue; ix[c++] = this.ea[e]; ix[c++] = this.eb[e]; }
+    this.rungGeo.setDrawRange(0, c);
+    this.rungGeo.index.needsUpdate = true;
+    this.rungsDirty = false;
+  }
 
-  kill(e) { if (e >= 0) this.alive[e] = 0; }
-  tearQuad(i, j) {
-    if (j < 0 || j >= NV - 1) return;
-    const q = id(i, j);
-    if (this.torn[q]) return;
-    this.torn[q] = 1; this.kill(this.shA[q]); this.kill(this.shB[q]);
+  tearQuad(q) {
+    if (q < 0 || this.torn[q]) return;
+    this.torn[q] = 1;
+    this.alive[this.qd[q * 2]] = 0; this.alive[this.qd[q * 2 + 1]] = 0;
+    for (const b of this.qb[q]) this.alive[b] = 0;
     this.dirty = true;
   }
 
-  breakEdge(e, spawn = 0.12) {
-    if (e < 0 || !this.alive[e]) return;
-    this.alive[e] = 0; this.brokenCount++;
-    const i = this.ei[e], j = this.ej[e], t = this.type[e];
-    if (t === T_COURSE) {
-      this.kill(this.cbIdx[id(i - 1, j)]); this.kill(this.cbIdx[id(i, j)]);
-      this.tearQuad(i, j); this.tearQuad(i, j - 1);
-      if (spawn && !reinforced(j) && this.fronts.length < 8 && Math.random() < spawn) {
-        const maxLen = 6 + (Math.random() * 30) | 0;
-        this.fronts.push({ i, j, d: 1, idle: 0, len: 0, maxLen }, { i, j, d: -1, idle: 0, len: 0, maxLen: 6 + (Math.random() * 30) | 0 });
-      }
-    } else if (t === T_WALE) {
-      if (j > 0) this.kill(this.wbIdx[id(i, j - 1)]);
-      this.kill(this.wbIdx[id(i, j)]);
-      this.tearQuad(i - 1, j); this.tearQuad(i, j);
+  // разрыв ребра. spawn — вероятность пустить стрелку
+  breakEdge(e, spawn = 0.1) {
+    if (!this.alive[e] || e >= this.nStruct) return;
+    const t = this.type[e];
+    if (t === RUNG) { this.alive[e] = 0; this.rungsDirty = true; return; }
+    this.alive[e] = 0; this.broken++;
+    this.tearQuad(this.eq0[e]); this.tearQuad(this.eq1[e]);
+    if (t === COURSE && !this.band[e] && this.fronts.length < 10) {
+      if (Math.random() < spawn) this.fronts.push({ e, q: this.eq0[e], len: 0, max: 10 + (Math.random() * 45) | 0, idle: 0 });
+      if (Math.random() < spawn) this.fronts.push({ e, q: this.eq1[e], len: 0, max: 10 + (Math.random() * 45) | 0, idle: 0 });
     }
   }
 
-  edgeStrain(e) {
-    const a = this.ea[e] * 3, b = this.eb[e] * 3, P = this.pos;
+  // петли столбика распускаются: ребро становится «перемычкой» — тонкой нитью
+  toRung(e) {
+    this.type[e] = RUNG;
+    this.rest[e] *= 1.7;            // нить с провисом
+    this.a0[e] = A0[RUNG]; this.knl[e] = 0; this.ac[e] = ACOMP[RUNG];
+    this.thr[e] = 1.2 + Math.random() * 1.5;
+    this.tearQuad(this.eq0[e]); this.tearQuad(this.eq1[e]);
+    this.rungs.push(e); this.rungsDirty = true; this.broken++;
+  }
+
+  strain(e) {
+    const P = this.pos, a = this.ea[e] * 3, b = this.eb[e] * 3;
     const dx = P[a] - P[b], dy = P[a + 1] - P[b + 1], dz = P[a + 2] - P[b + 2];
     return Math.sqrt(dx * dx + dy * dy + dz * dz) / this.rest[e] - 1;
   }
 
-  // --- один сабстеп
+  runs() {
+    const out = [];
+    for (const f of this.fronts) {
+      if (f.q < 0 || f.len > f.max) continue;
+      const Qe = this.qe, q = f.q;
+      let s = 0; while (s < 4 && Qe[q * 4 + s] !== f.e) s++;
+      if (s === 4) continue;
+      const e2 = Qe[q * 4 + (s + 2) % 4];
+      if (this.band[e2] || (this.type[e2] !== COURSE && this.type[e2] !== RUNG)) continue;
+      const nextQ = this.eq0[e2] === q ? this.eq1[e2] : this.eq0[e2];
+      if (this.type[e2] === RUNG || !this.alive[e2]) { f.e = e2; f.q = nextQ; out.push(f); continue; }
+      const st = this.strain(e2);
+      if (st > 0.04) {
+        if (Math.random() < Math.min(0.45, 0.12 * (st / 0.1) ** 2)) { this.toRung(e2); f.e = e2; f.q = nextQ; f.len++; f.idle = 0; }
+        out.push(f);
+      } else if (++f.idle < 1200) out.push(f);
+    }
+    this.fronts = out;
+  }
+
   predict(h, alpha) {
-    const P = this.pos, Q = this.prev, V = this.vel, G = this.grabTarget, GP = this.grabPrev;
+    const P = this.pos, Q = this.prev, V = this.vel, G = this.grabTarget, GP = this.grabPrev, W = this.invMass, gr = this.grabbed;
     for (let k = 0; k < this.n; k++) {
       const k3 = k * 3;
-      if (this.grabbed[k]) {
-        Q[k3] = P[k3]; Q[k3 + 1] = P[k3 + 1]; Q[k3 + 2] = P[k3 + 2];
+      Q[k3] = P[k3]; Q[k3 + 1] = P[k3 + 1]; Q[k3 + 2] = P[k3 + 2];
+      if (gr[k]) {
         P[k3] = GP[k3] + (G[k3] - GP[k3]) * alpha;
         P[k3 + 1] = GP[k3 + 1] + (G[k3 + 1] - GP[k3 + 1]) * alpha;
         P[k3 + 2] = GP[k3 + 2] + (G[k3 + 2] - GP[k3 + 2]) * alpha;
         continue;
       }
-      if (this.invMass[k] === 0) continue;
+      if (W[k] === 0) continue;
       V[k3 + 1] += GRAVITY * h;
-      Q[k3] = P[k3]; Q[k3 + 1] = P[k3 + 1]; Q[k3 + 2] = P[k3 + 2];
       P[k3] += V[k3] * h; P[k3 + 1] += V[k3 + 1] * h; P[k3 + 2] += V[k3 + 2] * h;
     }
   }
 
   solve(h) {
     const P = this.pos, W = this.invMass, G = this.grabbed, h2 = h * h, tm = this.tearMul;
-    const ea = this.ea, eb = this.eb, rest = this.rest, alive = this.alive, thr = this.thr, a0 = this.a0, knl = this.knl, ac = this.ac, E = this.E;
+    const ea = this.ea, eb = this.eb, rest = this.rest, alive = this.alive, thr = this.thr;
+    const a0 = this.a0, knl = this.knl, ac = this.ac, type = this.type, E = this.E;
     for (let e = 0; e < E; e++) {
       if (!alive[e]) continue;
       const A = ea[e], B = eb[e];
-      const wa = G[A] ? 0 : W[A], wb = G[B] ? 0 : W[B];
-      const w = wa + wb;
+      const wa = G[A] ? 0 : W[A], wb = G[B] ? 0 : W[B], w = wa + wb;
       const a = A * 3, b = B * 3;
       const dx = P[a] - P[b], dy = P[a + 1] - P[b + 1], dz = P[a + 2] - P[b + 2];
       const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
       if (len < 1e-9) continue;
       const C = len - rest[e], s = C / rest[e];
-      if (s > thr[e] * tm) { this.breakEdge(e); continue; }
+      if (s > thr[e] * tm) { this.breakEdge(e, 0.12); continue; }
       if (w === 0) continue;
-      const alphaC = C < 0 ? ac[e] : a0[e] / (1 + knl[e] * s * s);
-      const dl = -C / (w + alphaC / h2) / len;
+      let alpha;
+      if (C < 0) { if (type[e] === RUNG) continue; alpha = ac[e]; }
+      else alpha = a0[e] / (1 + knl[e] * s * s);
+      const dl = -C / (w + alpha / h2) / len;
       P[a] += wa * dl * dx; P[a + 1] += wa * dl * dy; P[a + 2] += wa * dl * dz;
       P[b] -= wb * dl * dx; P[b + 1] -= wb * dl * dy; P[b + 2] -= wb * dl * dz;
     }
   }
 
   collide() {
-    const P = this.pos, Q = this.prev, L = this.leg;
+    const P = this.pos, Q = this.prev, S = this.skin.pos, N = this.skin.restN, si = this.skinIdx;
     for (let k = 0; k < this.n; k++) {
       this.contact[k] = 0;
       if (this.invMass[k] === 0 || this.grabbed[k]) continue;
-      const k3 = k * 3;
-      L.surfaceAt(P[k3], P[k3 + 1], P[k3 + 2]);
-      const dist = Math.sqrt(L.qdx * L.qdx + L.qdz * L.qdz), R = L.qr + MARGIN;
-      if (dist < R) {
-        const nx = L.qdx / dist, nz = L.qdz / dist;
-        P[k3] = L.qcx + nx * R; P[k3 + 2] = L.qcz + nz * R;
-        // трение о кожу
+      const k3 = k * 3, s3 = si[k] * 3;
+      const nx = N[s3], ny = N[s3 + 1], nz = N[s3 + 2];
+      const d = (P[k3] - S[s3]) * nx + (P[k3 + 1] - S[s3 + 1]) * ny + (P[k3 + 2] - S[s3 + 2]) * nz;
+      // d сильно < 0 → частица «с другой стороны» (пах, между пальцами) — эта плоскость не её
+      if (d < MARGIN && d > -0.006) {
+        const push = Math.min(MARGIN - d, 0.0015);
+        P[k3] += nx * push; P[k3 + 1] += ny * push; P[k3 + 2] += nz * push;
         const dpx = P[k3] - Q[k3], dpy = P[k3 + 1] - Q[k3 + 1], dpz = P[k3 + 2] - Q[k3 + 2];
-        const dn = dpx * nx + dpz * nz;
-        P[k3] -= FRICTION * (dpx - dn * nx); P[k3 + 1] -= FRICTION * dpy; P[k3 + 2] -= FRICTION * (dpz - dn * nz);
+        const dn = dpx * nx + dpy * ny + dpz * nz;
+        P[k3] -= FRICTION * (dpx - dn * nx); P[k3 + 1] -= FRICTION * (dpy - dn * ny); P[k3 + 2] -= FRICTION * (dpz - dn * nz);
         this.contact[k] = 1;
-      } else if (dist < R + 0.0015) this.contact[k] = 1;
+      } else if (d < MARGIN + 0.002) this.contact[k] = 1;
     }
   }
 
   updateVel(h) {
-    const P = this.pos, Q = this.prev, V = this.vel, inv = 1 / h;
-    for (let i = 0; i < this.n * 3; i++) V[i] = (P[i] - Q[i]) * inv * 0.9995;
+    const P = this.pos, Q = this.prev, V = this.vel, inv = DAMP / h;
+    for (let i = 0; i < this.n * 3; i++) V[i] = (P[i] - Q[i]) * inv;
   }
 
-  // --- стрелки: разрыв бежит вдоль петельного столбика, пока ткань натянута
-  runs() {
-    const out = [];
-    for (const f of this.fronts) {
-      const nj = f.j + f.d;
-      if (nj < 0 || nj >= NV || reinforced(nj)) continue;
-      const e = this.courseIdx[id(f.i, nj)];
-      if (!this.alive[e]) { f.j = nj; out.push(f); continue; }
-      const s = this.edgeStrain(e);
-      if (s > 0.03) {
-        const p = Math.min(0.3, 0.08 * (s / 0.1) ** 2);
-        if (Math.random() < p) { this.breakEdge(e, 0); f.j = nj; f.idle = 0; }
-        if (Math.random() < 0.006) continue; // стрелка сама останавливается
-        if (++f.len > f.maxLen) continue;
-        out.push(f);
-      } else if (++f.idle < 900) out.push(f);
+  // нитки соскальзывают — обновляем ближайшую вершину кожи прогулкой по графу
+  retarget() {
+    const P = this.pos, S = this.skin.pos, { start, list } = this.skin.adj, si = this.skinIdx;
+    for (let k = 0; k < this.n; k++) {
+      const k3 = k * 3; let s = si[k];
+      for (let it = 0; it < 3; it++) {
+        let best = s, bd = (P[k3] - S[s * 3]) ** 2 + (P[k3 + 1] - S[s * 3 + 1]) ** 2 + (P[k3 + 2] - S[s * 3 + 2]) ** 2;
+        for (let j = start[s]; j < start[s + 1]; j++) {
+          const t = list[j], d = (P[k3] - S[t * 3]) ** 2 + (P[k3 + 1] - S[t * 3 + 1]) ** 2 + (P[k3 + 2] - S[t * 3 + 2]) ** 2;
+          if (d < bd) { bd = d; best = t; }
+        }
+        if (best === s) break; s = best;
+      }
+      si[k] = s;
     }
-    this.fronts = out;
   }
 
-  // деформация для шейдера + давление на кожу
-  postStep() {
-    const n = this.n, cs = this.courseStrain, st = this.stretch, L = this.leg, P = this.pos;
-    for (let j = 0; j < NV; j++) for (let i = 0; i < NU; i++) {
-      const k = id(i, j);
-      let sc = 0, nc = 0, sw = 0, nw = 0, e;
-      e = this.courseIdx[k]; if (this.alive[e]) { sc += this.edgeStrain(e); nc++; }
-      e = this.courseIdx[id(i - 1, j)]; if (this.alive[e]) { sc += this.edgeStrain(e); nc++; }
-      e = this.waleIdx[k]; if (e >= 0 && this.alive[e]) { sw += this.edgeStrain(e); nw++; }
-      if (j > 0) { e = this.waleIdx[id(i, j - 1)]; if (this.alive[e]) { sw += this.edgeStrain(e); nw++; } }
+  updateStretch() {
+    const st = this.stretch, dm = this.damage, cs = this.cstrain, vs = this.vStart, ve = this.vEdges;
+    for (let k = 0; k < this.n; k++) {
+      let sc = 0, nc = 0, sw = 0, nw = 0, bad = 0, tot = 0;
+      for (let j = vs[k]; j < vs[k + 1]; j++) {
+        const e = ve[j]; tot++;
+        if (!this.alive[e] || this.type[e] === RUNG) { bad++; continue; }
+        const s = this.strain(e);
+        if (this.type[e] === COURSE) { sc += s; nc++; } else { sw += s; nw++; }
+      }
       sc = nc ? sc / nc : 0; sw = nw ? sw / nw : 0;
       cs[k] = sc;
-      st[k] = Math.max(0, (1 + Math.max(sc, 0)) * (1 + Math.max(sw, 0)) - 1);
+      // относительно растяжения «надетых» колготок (они уже растянуты на ~14%)
+      st[k] = Math.max(0, (1 + Math.max(sc, 0)) * (1 + Math.max(sw, 0)) / (1.16 * 1.05) - 1);
+      dm[k] = tot ? bad / tot : 0;
     }
-    for (let k = 0; k < n; k++) {
-      if (!this.contact[k] || cs[k] <= 0) continue;
-      const k3 = k * 3;
-      L.surfaceAt(P[k3], P[k3 + 1], P[k3 + 2]);
-      L.splat(L.qfy, L.qfa, PRESS_K * cs[k] / L.qr, L.force, L.wsum);
-    }
-    this.geometry.attributes.position.needsUpdate = true;
-    this.geometry.attributes.aStretch.needsUpdate = true;
+  }
+
+  postStep(frame) {
+    if (frame % 3 === 0) this.retarget();
+    this.updateStretch();
+    // давление натянутой ткани на кожу
+    const F = this.skin.force, FC = this.skin.fcount, cs = this.cstrain, si = this.skinIdx;
+    for (let k = 0; k < this.n; k++) if (this.contact[k] && cs[k] > 0) { F[si[k]] += SKIN_PRESS * Math.min(cs[k], 0.6); FC[si[k]]++; }
+    const g = this.geometry;
+    g.attributes.position.needsUpdate = true;
+    g.attributes.aStretch.needsUpdate = true;
+    g.attributes.aDamage.needsUpdate = true;
     if (this.dirty) this.rebuildIndex();
-    this.geometry.computeVertexNormals();
+    if (this.rungsDirty) this.rebuildRungs();
+    g.computeVertexNormals();
   }
 
   // --- взаимодействие
@@ -432,8 +474,7 @@ class Tights {
     let best = -1, bd = Infinity;
     for (let k = 0; k < this.n; k++) {
       if (this.invMass[k] === 0) continue;
-      const k3 = k * 3;
-      const d = Math.hypot(P[k3] - point.x, P[k3 + 1] - point.y, P[k3 + 2] - point.z);
+      const d = Math.hypot(P[k * 3] - point.x, P[k * 3 + 1] - point.y, P[k * 3 + 2] - point.z);
       if (d < bd) { bd = d; best = k; }
       if (d < radius) list.push(k);
     }
@@ -443,312 +484,408 @@ class Tights {
     for (const k of list) this.grabbed[k] = 1;
     this.setGrabTarget(point, true);
   }
-  setGrabTarget(point, snap = false) {
+  setGrabTarget(p, snap = false) {
     if (!this.grabList) return;
     this.grabPrev.set(this.grabTarget);
     this.grabList.forEach((k, m) => {
       const o = this.grabOffsets[m], k3 = k * 3;
-      this.grabTarget[k3] = point.x + o[0]; this.grabTarget[k3 + 1] = point.y + o[1]; this.grabTarget[k3 + 2] = point.z + o[2];
+      this.grabTarget[k3] = p.x + o[0]; this.grabTarget[k3 + 1] = p.y + o[1]; this.grabTarget[k3 + 2] = p.z + o[2];
       if (snap) { this.grabPrev[k3] = this.grabTarget[k3]; this.grabPrev[k3 + 1] = this.grabTarget[k3 + 1]; this.grabPrev[k3 + 2] = this.grabTarget[k3 + 2]; }
     });
   }
   settleGrab() { this.grabPrev.set(this.grabTarget); }
-  release() {
-    if (!this.grabList) return;
-    for (const k of this.grabList) this.grabbed[k] = 0;
-    this.grabList = null;
-  }
+  release() { if (!this.grabList) return; for (const k of this.grabList) this.grabbed[k] = 0; this.grabList = null; }
 
   scratch(point, radius) {
-    const P = this.pos;
-    for (let k = 0; k < this.n; k++) {
-      const k3 = k * 3;
-      if (Math.hypot(P[k3] - point.x, P[k3 + 1] - point.y, P[k3 + 2] - point.z) > radius) continue;
-      const i = k % NU, j = (k / NU) | 0;
-      if (reinforced(j)) continue;
-      this.breakEdge(this.courseIdx[k], 0.5);
-      if (Math.random() < 0.5) this.breakEdge(this.courseIdx[id(i - 1, j)], 0.5);
-      if (Math.random() < 0.3 && j < NV - 1) this.breakEdge(this.waleIdx[k], 0);
+    const P = this.pos, r2 = radius * radius;
+    for (let e = 0; e < this.nStruct; e++) {
+      if (!this.alive[e] || this.band[e] || this.type[e] === RUNG) continue;
+      const a = this.ea[e] * 3, b = this.eb[e] * 3;
+      const mx = (P[a] + P[b]) / 2 - point.x, my = (P[a + 1] + P[b + 1]) / 2 - point.y, mz = (P[a + 2] + P[b + 2]) / 2 - point.z;
+      if (mx * mx + my * my + mz * mz > r2) continue;
+      if (this.type[e] === COURSE) this.breakEdge(e, 0.55);
+      else if (Math.random() < 0.35) this.breakEdge(e, 0);
     }
   }
 }
 
-// ======================================================================
-// Шейдер колготок: плотность по закону Бера + утоньшение при растяжении
-// ======================================================================
-function makeTightsMaterial() {
-  return new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, side: THREE.DoubleSide,
-    uniforms: {
-      uColor: { value: new THREE.Color(0x141418) },
-      uDensity: { value: 0.5 },
-      uKey: { value: new THREE.Vector3(0.5, 0.8, 0.6).normalize() },
-      uFill: { value: new THREE.Vector3(-0.6, 0.3, -0.4).normalize() },
-    },
-    vertexShader: /* glsl */`
-      attribute float aStretch;
-      varying vec3 vN; varying vec3 vW; varying float vS;
-      void main() {
-        vN = normalize(normal);
-        vec4 w = modelMatrix * vec4(position, 1.0);
-        vW = w.xyz; vS = aStretch;
-        gl_Position = projectionMatrix * viewMatrix * w;
-      }`,
-    fragmentShader: /* glsl */`
-      uniform vec3 uColor; uniform float uDensity; uniform vec3 uKey; uniform vec3 uFill;
-      varying vec3 vN; varying vec3 vW; varying float vS;
-      void main() {
-        vec3 N = normalize(vN);
-        if (!gl_FrontFacing) N = -N;
-        vec3 V = normalize(cameraPosition - vW);
-        float ndv = clamp(abs(dot(N, V)), 0.06, 1.0);
-        // растянутая ткань: нити расходятся → прозрачнее
-        float dens = uDensity / (1.0 + 2.6 * vS);
-        // под углом взгляд проходит через больше нитей → темнее по краям
-        float a = 1.0 - pow(1.0 - dens, 1.0 / ndv);
-        float diff = 0.35 + 0.65 * max(dot(N, uKey), 0.0) + 0.2 * max(dot(N, uFill), 0.0);
-        vec3 H = normalize(uKey + V);
-        float sheen = pow(max(dot(N, H), 0.0), 18.0) * 0.28 + pow(1.0 - ndv, 3.0) * 0.06;
-        vec3 col = uColor * diff + vec3(sheen);
-        gl_FragColor = vec4(col, clamp(a + sheen * 0.5, 0.0, 0.98));
-        #include <colorspace_fragment>
-      }`,
-  });
+// ============================================================================
+// Материалы
+// ============================================================================
+function makeNoiseTexture(size, fn) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const x = c.getContext('2d'), img = x.createImageData(size, size);
+  for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) {
+    const [r, g, b] = fn(i, j); const o = (j * size + i) * 4;
+    img.data[o] = r; img.data[o + 1] = g; img.data[o + 2] = b; img.data[o + 3] = 255;
+  }
+  x.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.NoColorSpace;
+  return t;
 }
 
-// ======================================================================
+// микрорельеф кожи (поры) — карта высот → нормали, трипланарно в шейдере
+function skinMaterial() {
+  const N = 256, h = new Float32Array(N * N);
+  for (let k = 0; k < 900; k++) { const x = Math.random() * N | 0, y = Math.random() * N | 0; h[y * N + x] -= 1; }
+  for (let i = 0; i < N * N; i++) h[i] += (Math.random() - 0.5) * 0.25;
+  const blur = (a) => { const o = new Float32Array(N * N); for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) { let s = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) s += a[((y + dy + N) % N) * N + (x + dx + N) % N]; o[y * N + x] = s / 9; } return o; };
+  const hb = blur(blur(h));
+  const tex = makeNoiseTexture(N, (x, y) => {
+    const dx = hb[y * N + (x + 1) % N] - hb[y * N + (x - 1 + N) % N], dy = hb[((y + 1) % N) * N + x] - hb[((y - 1 + N) % N) * N + x];
+    const s = 2.2;
+    return [128 + dx * s * 127 | 0, 128 + dy * s * 127 | 0, 255];
+  });
+  const m = new THREE.MeshPhysicalMaterial({
+    color: 0xe7b9a0, roughness: 0.5, vertexColors: true,
+    sheen: 0.35, sheenRoughness: 0.55, sheenColor: new THREE.Color(0xffd2c0),
+    specularIntensity: 0.55,
+  });
+  m.userData.poreTex = tex;
+  m.onBeforeCompile = (sh) => {
+    sh.uniforms.uPores = { value: tex };
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vObjPos; varying vec3 vObjN;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvObjPos = position; vObjN = normal;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform sampler2D uPores; varying vec3 vObjPos; varying vec3 vObjN;')
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        {
+          vec3 w = abs(normalize(vObjN)); w = pow(w, vec3(4.0)); w /= (w.x + w.y + w.z);
+          vec3 p = vObjPos * 22.0;
+          vec2 nx = texture2D(uPores, p.zy).xy * 2.0 - 1.0;
+          vec2 ny = texture2D(uPores, p.xz).xy * 2.0 - 1.0;
+          vec2 nz = texture2D(uPores, p.xy).xy * 2.0 - 1.0;
+          vec3 bump = vec3(0.0, nx.y, nx.x) * w.x + vec3(ny.x, 0.0, ny.y) * w.y + vec3(nz.x, nz.y, 0.0) * w.z;
+          normal = normalize(normal + (viewMatrix * vec4(bump * 0.35, 0.0)).xyz);
+        }`)
+      // мягкий «подповерхностный» перелив: тёплый wrap-свет в полутенях
+      .replace('vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;',
+        `vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;
+         totalDiffuse += diffuseColor.rgb * vec3(0.55, 0.16, 0.08) * 0.22 * (1.0 - saturate(dot(normal, normalize(vViewPosition)))) * length(reflectedLight.indirectDiffuse + 0.1);`);
+  };
+  return m;
+}
+
+function tightsMaterial() {
+  const m = new THREE.MeshPhysicalMaterial({
+    color: 0x0c0c0f, roughness: 0.42, metalness: 0,
+    sheen: 1.0, sheenRoughness: 0.32, sheenColor: new THREE.Color(0x9a9aa6),
+    specularIntensity: 0.9, side: THREE.DoubleSide,
+    transparent: true, depthWrite: false,
+    blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  });
+  m.userData.uniforms = { uDensity: { value: 0.6 }, uSpecKeep: { value: 0.65 } };
+  m.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, m.userData.uniforms);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aStretch; attribute float aDamage; attribute vec3 aRest;\nvarying float vStretch; varying float vDamage; varying vec3 vRest;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvStretch = aStretch; vDamage = aDamage; vRest = aRest;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform float uDensity; uniform float uSpecKeep; varying float vStretch; varying float vDamage; varying vec3 vRest;')
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        {
+          float ndv = clamp(abs(dot(normal, normalize(vViewPosition))), 0.04, 1.0);
+          // растянутые нити расходятся → ткань тоньше
+          float dens = uDensity / (1.0 + 2.0 * vStretch);
+          // вязка: мелкие петли, гаснут на расстоянии (без муара)
+          vec3 gp = vRest * vec3(1500.0, 1100.0, 1500.0);
+          float fw = clamp(length(fwidth(gp)) * 0.6, 0.0, 1.0);
+          float knit = 0.5 + 0.5 * sin(gp.x + gp.z) * sin(gp.y * 1.3);
+          dens *= mix(0.86 + 0.28 * knit, 1.0, fw);
+          // у краёв дырок — распущенные петли гуще и светлее
+          dens = clamp(dens + vDamage * 0.3, 0.0, 0.995);
+          // закон Бера: под углом луч проходит больше нитей → края ноги темнее
+          diffuseColor.a = 1.0 - pow(1.0 - dens, 1.0 / ndv);
+        }`)
+      .replace('#include <opaque_fragment>', `
+        #ifdef USE_SHEEN
+          vec3 tDiff = totalDiffuse * sheenEnergyComp;
+        #else
+          vec3 tDiff = totalDiffuse;
+        #endif
+        vec3 tSpec = outgoingLight - tDiff;
+        float Acov = diffuseColor.a;
+        gl_FragColor = vec4(tDiff * Acov + tSpec * mix(Acov, 1.0, uSpecKeep), Acov);`);
+  };
+  return m;
+}
+
+function knitMaterial(color) {
+  // рубчик вязки: вертикальные рёбра
+  const N = 128;
+  const tex = makeNoiseTexture(N, (x, y) => {
+    const rib = Math.sin(x / N * Math.PI * 2 * 8);
+    const loop = Math.sin(y / N * Math.PI * 2 * 16 + (Math.floor(x / (N / 16)) % 2) * Math.PI);
+    const nx = Math.cos(x / N * Math.PI * 2 * 8) * 0.7, ny = Math.cos(y / N * Math.PI * 2 * 16) * 0.25 * (0.5 + 0.5 * rib);
+    return [128 + nx * 120 | 0, 128 + ny * 120 + loop * 6 | 0, 255];
+  });
+  const m = new THREE.MeshPhysicalMaterial({ color, roughness: 0.92, sheen: 1, sheenRoughness: 0.7, sheenColor: new THREE.Color(0xffffff).multiplyScalar(0.5), side: THREE.DoubleSide });
+  m.onBeforeCompile = (sh) => {
+    sh.uniforms.uKnit = { value: tex };
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vObjPos; varying vec3 vObjN;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvObjPos = position; vObjN = normal;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform sampler2D uKnit; varying vec3 vObjPos; varying vec3 vObjN;')
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        {
+          vec3 w = abs(normalize(vObjN)); w = pow(w, vec3(3.0)); w /= (w.x + w.y + w.z);
+          vec3 p = vObjPos * vec3(55.0, 30.0, 55.0);
+          vec2 a = texture2D(uKnit, p.zy).xy * 2.0 - 1.0, b = texture2D(uKnit, p.xz).xy * 2.0 - 1.0, c = texture2D(uKnit, p.xy).xy * 2.0 - 1.0;
+          vec3 bump = vec3(0.0, a.y, a.x) * w.x + vec3(b.x, 0.0, b.y) * w.y + vec3(c.x, c.y, 0.0) * w.z;
+          normal = normalize(normal + (viewMatrix * vec4(bump * 0.6, 0.0)).xyz);
+        }`);
+  };
+  return m;
+}
+
+// ============================================================================
 // Сцена
-// ======================================================================
-const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+// ============================================================================
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, isMobile ? 1.5 : 2));
 renderer.setSize(innerWidth, innerHeight);
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMapping = THREE.AgXToneMapping;
+renderer.toneMappingExposure = 0.95;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-document.body.appendChild(renderer.domElement);
+document.getElementById('stage').appendChild(renderer.domElement);
 
+const BG = new THREE.Color(0x15130f);
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x1b1c22);
-const pmrem = new THREE.PMREMGenerator(renderer);
-scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-scene.environmentIntensity = 0.55;
+scene.background = BG;
+scene.fog = new THREE.Fog(BG, 2.6, 6);
 
-const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.02, 20);
-camera.position.set(0.7, 0.55, 1.95);
+const camera = new THREE.PerspectiveCamera(30, innerWidth / innerHeight, 0.03, 30);
+camera.position.set(0.62, 0.52, 1.85);
 
-const key = new THREE.DirectionalLight(0xfff1e6, 2.2);
-key.position.set(1.2, 2.0, 1.5);
+// свет: тёплый ключевой прожектор (пятно на полу) + холодный контровой (блик по силуэту нейлона)
+const key = new THREE.SpotLight(0xfff0e0, 22, 0, 0.45, 0.8, 1.5);
+key.position.set(1.3, 3.0, 2.1);
+key.target.position.set(0, 0.45, 0);
 key.castShadow = true;
-key.shadow.mapSize.set(1024, 1024);
-Object.assign(key.shadow.camera, { left: -0.6, right: 0.6, top: 1.2, bottom: -0.2, near: 0.5, far: 5 });
-key.shadow.bias = -0.0005;
-scene.add(key);
-scene.add(new THREE.HemisphereLight(0xdde4ff, 0x2a2420, 0.5));
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.bias = -0.0002; key.shadow.normalBias = 0.012; key.shadow.radius = 5;
+key.shadow.camera.near = 1; key.shadow.camera.far = 7;
+scene.add(key, key.target);
+const rim = new THREE.DirectionalLight(0xbcd2ff, 2.6); rim.position.set(-1.8, 1.2, -2.2); scene.add(rim);
+const rim2 = new THREE.DirectionalLight(0xffcfa8, 1.8); rim2.position.set(2.0, 0.7, -1.4); scene.add(rim2);
+const fill = new THREE.DirectionalLight(0xfff2e6, 0.35); fill.position.set(-1.5, 0.8, 2.0); scene.add(fill);
+scene.add(new THREE.HemisphereLight(0x8a8fa0, 0x1a1410, 0.12));
 
-const floor = new THREE.Mesh(new THREE.CircleGeometry(1.4, 64), new THREE.MeshStandardMaterial({ color: 0x2a2b33, roughness: 0.95 }));
-floor.rotation.x = -Math.PI / 2; floor.position.y = -0.075; floor.receiveShadow = true;
-scene.add(floor);
+// пол, растворяющийся в фоне
+const floorMat = new THREE.MeshLambertMaterial({ color: 0x2a2520 });
+const floor = new THREE.Mesh(new THREE.CircleGeometry(8, 96), floorMat);
+floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
 
-const skinMat = new THREE.MeshPhysicalMaterial({ color: 0xf0c4ab, roughness: 0.55, sheen: 0.4, sheenColor: new THREE.Color(0xffc9b5), sheenRoughness: 0.6 });
-const footMat = new THREE.MeshStandardMaterial({ color: 0x222226, roughness: 0.6 });
-const shortsMat = new THREE.MeshStandardMaterial({ color: 0x2b3550, roughness: 0.9 });
-const tightsMat = makeTightsMaterial();
+new RGBELoader().load('assets/venice_sunset_1k.hdr', (hdr) => {
+  hdr.mapping = THREE.EquirectangularReflectionMapping;
+  const pm = new THREE.PMREMGenerator(renderer);
+  scene.environment = pm.fromEquirectangular(hdr).texture;
+  scene.environmentIntensity = 0.3;
+  scene.environmentRotation = new THREE.Euler(0, 2.2, 0);
+  hdr.dispose(); pm.dispose();
+});
 
-const legs = [new Leg(-1, skinMat), new Leg(1, skinMat)];
-legs.forEach(l => scene.add(l.mesh));
-
-// стопы (статичные, «под колготками») и шорты
-for (const L of legs) {
-  const cx = L.cx[0], cz = L.cz[0];
-  const sole = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), footMat);
-  sole.scale.set(0.036, 0.028, 0.115); sole.position.set(cx, -0.045, cz + 0.045);
-  const heel = new THREE.Mesh(new THREE.SphereGeometry(0.037, 24, 16), footMat);
-  heel.position.set(cx, -0.035, cz - 0.012);
-  const ankle = new THREE.Mesh(new THREE.CylinderGeometry(0.0345, 0.037, 0.065, 32), footMat);
-  ankle.position.set(cx, -0.01, cz);
-  for (const m of [sole, heel, ankle]) { m.castShadow = true; scene.add(m); }
-
-  // штанина шорт по форме бедра
-  const y0 = 0.74, rows = 12, segs = 48, verts = [], idx = [];
-  for (let r = 0; r <= rows; r++) {
-    const y = y0 + (LEG_Y1 + 0.02 - y0) * r / rows;
-    for (let s = 0; s <= segs; s++) {
-      const th = s / segs * Math.PI * 2, rad = legShapeR(y, th) + 0.007 + (r === 0 ? 0.002 : 0);
-      verts.push(legCX(y, L.side) + Math.sin(th) * rad, y, legCZ(y) + Math.cos(th) * rad);
-    }
-  }
-  for (let r = 0; r < rows; r++) for (let s = 0; s < segs; s++) {
-    const a = r * (segs + 1) + s, b = a + 1, c = b + segs + 1, d = a + segs + 1;
-    idx.push(a, b, c, a, c, d);
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3)); g.setIndex(idx); g.computeVertexNormals();
-  const sh = new THREE.Mesh(g, shortsMat); sh.castShadow = true; scene.add(sh);
+// постобработка: MSAA + ambient occlusion
+const rt = new THREE.WebGLRenderTarget(innerWidth, innerHeight, { type: THREE.HalfFloatType, samples: isMobile ? 2 : 4 });
+const composer = new EffectComposer(renderer, rt);
+composer.addPass(new RenderPass(scene, camera));
+let gtao = null;
+if (!isMobile) {
+  gtao = new GTAOPass(scene, camera, innerWidth, innerHeight);
+  gtao.output = GTAOPass.OUTPUT.Default;
+  gtao.blendIntensity = 0.9;
+  gtao.updateGtaoMaterial({ radius: 0.12, distanceExponent: 1.5, thickness: 1, scale: 1.2, samples: 16 });
+  gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 16 });
+  composer.addPass(gtao);
 }
-const pelvis = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 24), shortsMat);
-pelvis.scale.set(0.2, 0.13, 0.135); pelvis.position.set(0, 0.95, -0.008); pelvis.castShadow = true;
-scene.add(pelvis);
+composer.addPass(new OutputPass());
 
-let tights = [];
-function newTights() {
-  for (const t of tights) scene.remove(t.mesh);
-  tights = legs.map(L => new Tights(L, tightsMat));
-  tights.forEach(t => { t.tearMul = settings.strength; scene.add(t.mesh); });
-  for (const L of legs) { L.dent.fill(0); L.vel.fill(0); }
-}
+const controls = new OrbitControls(camera, renderer.domElement);
 
-// ======================================================================
-// UI
-// ======================================================================
+// ============================================================================
+// Сборка персонажа
+// ============================================================================
 const COLORS = [
-  { name: 'чёрные', c: 0x141418, foot: 0x1c1c20 },
-  { name: 'телесные', c: 0xc69276, foot: 0xc99a82 },
-  { name: 'серые', c: 0x55575f, foot: 0x6a6b72 },
-  { name: 'белые', c: 0xecebea, foot: 0xe6e2df },
+  { name: 'чёрные', c: 0x0b0b0e, sheen: 0x8f8f9c },
+  { name: 'телесные', c: 0xb98a6e, sheen: 0xf0d2bf },
+  { name: 'кофе', c: 0x3d2519, sheen: 0xb08a70 },
+  { name: 'графит', c: 0x34353c, sheen: 0xb4b6c2 },
+  { name: 'бордо', c: 0x3a0812, sheen: 0xc07080 },
+  { name: 'белые', c: 0xeeebe6, sheen: 0xffffff },
 ];
-const settings = { mode: 'pull', denier: 40, strength: 1, color: 0 };
-function applyLook() {
-  const dens = 1 - Math.exp(-settings.denier / 32);
-  tightsMat.uniforms.uDensity.value = dens;
-  const col = COLORS[settings.color];
-  tightsMat.uniforms.uColor.value.setHex(col.c);
-  footMat.color.setHex(col.foot).lerp(new THREE.Color(0xf0c4ab), (1 - dens) * 0.15);
-}
-document.querySelectorAll('.modes button').forEach(b => b.onclick = () => {
-  settings.mode = b.dataset.mode;
-  document.querySelectorAll('.modes button').forEach(x => x.classList.toggle('on', x === b));
-});
-const den = document.getElementById('den'), str = document.getElementById('str');
-den.oninput = () => { settings.denier = +den.value; document.getElementById('denv').textContent = den.value; applyLook(); };
-str.oninput = () => { settings.strength = +str.value; document.getElementById('strv').textContent = (+str.value).toFixed(1); tights.forEach(t => t.tearMul = settings.strength); };
-const colorsEl = document.getElementById('colors');
-COLORS.forEach((c, i) => {
-  const s = document.createElement('div');
-  s.className = 'sw' + (i === 0 ? ' on' : ''); s.title = c.name;
-  s.style.background = '#' + c.c.toString(16).padStart(6, '0');
-  s.onclick = () => { settings.color = i; colorsEl.querySelectorAll('.sw').forEach(x => x.classList.toggle('on', x === s)); applyLook(); };
-  colorsEl.appendChild(s);
-});
-document.getElementById('reset').onclick = newTights;
-const ui = document.getElementById('ui'), toggle = document.getElementById('toggle');
-toggle.onclick = () => { ui.classList.toggle('collapsed'); toggle.textContent = ui.classList.contains('collapsed') ? '▸' : '▾'; };
-if (innerWidth < 600) toggle.onclick();
+const settings = { mode: 'pull', denier: 30, strength: 1, color: 0, skirt: true };
 
-// ======================================================================
+const skinMat = skinMaterial();
+const tMat = tightsMaterial();
+const rungMat = new THREE.LineBasicMaterial({ color: 0x111114, transparent: true, opacity: 0.85 });
+let skin, tights, skirt, sweater, M;
+
+async function init() {
+  M = await loadModel('assets/model.bin');
+  skin = new Skin(M.bodyP.slice(), M.bodyI, skinMat);
+  scene.add(skin.mesh);
+
+  const mk = (P, I, mat) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(P, 3)); g.setIndex(new THREE.BufferAttribute(I, 1));
+    g.computeVertexNormals();
+    const m = new THREE.Mesh(g, mat); m.castShadow = true; m.receiveShadow = true; return m;
+  };
+  skirt = mk(M.skirtP, M.skirtI, new THREE.MeshPhysicalMaterial({ color: 0x1b1d24, roughness: 0.78, sheen: 0.6, sheenRoughness: 0.5, sheenColor: new THREE.Color(0x50566a), side: THREE.DoubleSide }));
+  sweater = mk(M.sweaterP, M.sweaterI, knitMaterial(0xa89a88));
+  scene.add(skirt, sweater);
+
+  newTights();
+  applyLook();
+  controls.target.set(0, 0.46, 0);
+  controls.enableDamping = true; controls.dampingFactor = 0.08;
+  controls.enablePan = false;
+  controls.minDistance = 0.45; controls.maxDistance = 2.3;
+  controls.minPolarAngle = 1.15; controls.maxPolarAngle = 1.78;
+  controls.update();
+  // дать колготкам «сесть» (без разрывов)
+  tights.tearMul = 1e9;
+  for (let i = 0; i < 60; i++) step();
+  tights.tearMul = settings.strength; settled = true;
+  document.getElementById('loading').classList.add('hide');
+  requestAnimationFrame(loop);
+}
+
+function newTights() {
+  if (tights) { scene.remove(tights.mesh, tights.rungMesh); tights.geometry.dispose(); }
+  tights = new Tights(M, skin, tMat, rungMat);
+  tights.tearMul = settings.strength;
+  scene.add(tights.mesh, tights.rungMesh);
+  skin.dent.fill(0); skin.vel.fill(0);
+  if (settled) { tights.tearMul = 1e9; for (let i = 0; i < 40; i++) step(); tights.tearMul = settings.strength; }
+}
+let settled = false;
+
+function applyLook() {
+  const dens = 1 - Math.exp(-settings.denier / 25);
+  tMat.userData.uniforms.uDensity.value = dens;
+  const c = COLORS[settings.color];
+  tMat.color.setHex(c.c);
+  tMat.sheenColor.setHex(c.sheen).multiplyScalar(0.35 + 0.5 * (1 - dens));
+  rungMat.color.setHex(c.c).multiplyScalar(1.4);
+  if (skirt) skirt.visible = settings.skirt;
+}
+
+// ============================================================================
+// UI
+// ============================================================================
+const $ = (s) => document.querySelector(s);
+document.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => {
+  settings.mode = b.dataset.mode;
+  document.querySelectorAll('[data-mode]').forEach(x => x.classList.toggle('on', x === b));
+}));
+$('#den').addEventListener('input', (e) => { settings.denier = +e.target.value; $('#denv').textContent = e.target.value; applyLook(); });
+$('#str').addEventListener('input', (e) => { settings.strength = +e.target.value; $('#strv').textContent = (+e.target.value).toFixed(1); if (tights) tights.tearMul = settings.strength; });
+$('#skirt').addEventListener('change', (e) => { settings.skirt = e.target.checked; applyLook(); });
+$('#reset').addEventListener('click', () => newTights());
+$('#panelToggle').addEventListener('click', () => $('#panel').classList.toggle('open'));
+if (!isMobile) $('#panel').classList.add('open');
+COLORS.forEach((c, i) => {
+  const s = document.createElement('button');
+  s.className = 'sw' + (i === settings.color ? ' on' : ''); s.title = c.name;
+  s.style.background = '#' + c.c.toString(16).padStart(6, '0');
+  s.addEventListener('click', () => { settings.color = i; document.querySelectorAll('.sw').forEach(x => x.classList.toggle('on', x === s)); applyLook(); });
+  $('#colors').appendChild(s);
+});
+
+// ============================================================================
 // Ввод
-// ======================================================================
+// ============================================================================
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
-const dragPlane = new THREE.Plane();
-const tmpV = new THREE.Vector3();
-let action = null; // { kind:'pull', t } | { kind:'scratch' } | { kind:'press', leg, point }
+const plane = new THREE.Plane();
+const tmp = new THREE.Vector3();
+let action = null;
 
-function pick(e) {
+function setRay(e) {
   const r = renderer.domElement.getBoundingClientRect();
   ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
-  const hits = raycaster.intersectObjects([...tights.map(t => t.mesh), ...legs.map(l => l.mesh)], false);
-  return hits[0] || null;
 }
-function legFor(point) { return point.x < 0 ? legs[0] : legs[1]; }
-
+function pick(e) {
+  setRay(e);
+  const objs = [tights.mesh, skin.mesh, sweater]; if (skirt.visible) objs.push(skirt);
+  const h = raycaster.intersectObjects(objs, false)[0];
+  return h && (h.object === tights.mesh || h.object === skin.mesh) ? h : null;
+}
 renderer.domElement.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0) return;
+  if (e.button !== 0 || !tights) return;
   const hit = pick(e);
   if (!hit) return;
   controls.enabled = false;
   renderer.domElement.setPointerCapture(e.pointerId);
-  const t = hit.object.userData.tights;
-  if (settings.mode === 'pull' && t) {
-    t.pinch(hit.point, 0.016);
-    dragPlane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(tmpV).clone(), hit.point);
-    action = { kind: 'pull', t };
+  $('#hint').classList.add('hide');
+  const onTights = hit.object === tights.mesh;
+  if (settings.mode === 'pull' && onTights) {
+    tights.pinch(hit.point, 0.017);
+    plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(tmp).clone(), hit.point);
+    action = { kind: 'pull' };
   } else if (settings.mode === 'scratch') {
-    if (t) t.scratch(hit.point, 0.008);
+    if (onTights) tights.scratch(hit.point, 0.0045);
     action = { kind: 'scratch' };
   } else {
-    action = { kind: 'press', leg: legFor(hit.point), point: hit.point.clone() };
+    action = { kind: 'press', point: hit.point.clone() };
   }
-});
+}, { capture: true });
 renderer.domElement.addEventListener('pointermove', (e) => {
   if (!action) return;
-  if (action.kind === 'pull') {
-    const r = renderer.domElement.getBoundingClientRect();
-    ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
-    raycaster.setFromCamera(ndc, camera);
-    if (raycaster.ray.intersectPlane(dragPlane, tmpV)) action.target = tmpV.clone();
-  } else {
-    const hit = pick(e);
-    if (!hit) return;
-    if (action.kind === 'scratch') { const t = hit.object.userData.tights; if (t) t.scratch(hit.point, 0.008); }
-    else { action.leg = legFor(hit.point); action.point = hit.point.clone(); }
-  }
+  if (action.kind === 'pull') { setRay(e); if (raycaster.ray.intersectPlane(plane, tmp)) action.target = tmp.clone(); return; }
+  const hit = pick(e); if (!hit) return;
+  if (action.kind === 'scratch') { if (hit.object === tights.mesh) tights.scratch(hit.point, 0.0045); }
+  else action.point = hit.point.clone();
 });
-function endAction() {
-  if (action && action.kind === 'pull') action.t.release();
-  action = null; controls.enabled = true;
-}
-renderer.domElement.addEventListener('pointerup', endAction);
-renderer.domElement.addEventListener('pointercancel', endAction);
-
-const controls = new OrbitControls(camera, renderer.domElement);
-controls.target.set(0, 0.45, 0);
-controls.enableDamping = true;
-controls.minDistance = 0.35; controls.maxDistance = 3;
-controls.maxPolarAngle = Math.PI * 0.62;
-controls.update();
+const end = () => { if (action && action.kind === 'pull') tights.release(); action = null; controls.enabled = true; };
+renderer.domElement.addEventListener('pointerup', end);
+renderer.domElement.addEventListener('pointercancel', end);
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
-  renderer.setSize(innerWidth, innerHeight);
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
 });
 
-// ======================================================================
+// ============================================================================
 // Цикл
-// ======================================================================
-const stats = document.getElementById('stats');
-let frames = 0, acc = 0, last = performance.now();
-
+// ============================================================================
+let frame = 0;
 function step() {
   if (action && action.kind === 'pull') {
-    if (action.target) { action.t.setGrabTarget(action.target); action.target = null; }
-    else action.t.settleGrab();
+    if (action.target) { tights.setGrabTarget(action.target); action.target = null; } else tights.settleGrab();
   }
-  if (action && action.kind === 'press') {
-    const L = action.leg; L.surfaceAt(action.point.x, action.point.y, action.point.z);
-    L.press(L.qfy, L.qfa, 0.016);
-  }
+  if (action && action.kind === 'press') skin.press(action.point, 0.014, 0.018);
   const h = DT / SUB;
   for (let s = 0; s < SUB; s++) {
-    const alpha = (s + 1) / SUB;
-    for (const t of tights) { t.predict(h, alpha); t.solve(h); t.collide(); t.updateVel(h); }
+    tights.predict(h, (s + 1) / SUB); tights.solve(h); tights.collide(); tights.updateVel(h);
   }
-  for (const t of tights) { t.runs(); t.postStep(); }
-  for (const L of legs) { L.step(DT); L.updateMesh(); }
+  tights.runs();
+  tights.postStep(frame++);
+  skin.step(DT);
 }
 
+const stats = $('#stats');
+let fc = 0, acc = 0, last = performance.now();
 function loop(now) {
   const t0 = performance.now();
   step();
-  const simMs = performance.now() - t0;
+  const ms = performance.now() - t0;
   controls.update();
-  renderer.render(scene, camera);
-  frames++; acc += simMs;
+  composer.render();
+  fc++; acc += ms;
   if (now - last > 1000) {
-    const broken = tights.reduce((a, t) => a + t.brokenCount, 0);
-    const runs = tights.reduce((a, t) => a + t.fronts.length, 0);
-    const ms = acc / frames;
-    // слабое устройство → меньше сабстепов (ткань чуть мягче, но плавно)
-    if (ms > 12 && SUB > 5) SUB--; else if (ms < 5 && SUB < 10) SUB++;
-    stats.textContent = `${frames} fps · физика ${ms.toFixed(1)} мс ×${SUB} · порвано нитей ${broken} · стрелок ${runs}`;
-    frames = 0; acc = 0; last = now;
+    const avg = acc / fc;
+    if (avg > 11 && SUB > 4) SUB--; else if (avg < 5 && SUB < 10) SUB++;
+    stats.textContent = `${fc} fps · физика ${avg.toFixed(1)} мс ×${SUB} · порвано ${tights.broken} · стрелок ${tights.fronts.length}`;
+    fc = 0; acc = 0; last = now;
   }
   requestAnimationFrame(loop);
 }
 
-applyLook();
-newTights();
-// дать колготкам «сесть» на ноги
-for (let i = 0; i < 30; i++) step();
-requestAnimationFrame(loop);
-window.__sim = { tights, legs, step, camera, settings, get tightsNow() { return tights; } };
+init().catch((e) => { document.getElementById('loading').textContent = 'Ошибка загрузки: ' + e.message; console.error(e); });
+window.__app = { get tights() { return tights; }, get skin() { return skin; }, camera, step, settings, controls };

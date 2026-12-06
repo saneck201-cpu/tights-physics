@@ -3,64 +3,97 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>Tights Physics</title>
+<title>Nylon — tights physics</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1c22; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #eee; }
-  canvas { display: block; touch-action: none; }
-  #ui {
-    position: fixed; top: 12px; left: 12px; width: 230px;
-    background: rgba(20, 21, 28, 0.82); backdrop-filter: blur(8px);
-    border: 1px solid rgba(255,255,255,0.08); border-radius: 14px;
-    padding: 12px 14px; font-size: 13px; user-select: none;
+  :root { --glass: rgba(22, 20, 18, 0.62); --line: rgba(255,255,255,0.08); --acc: #d9b38c; --txt: #eae5df; --mut: #9a948c; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #15130f; color: var(--txt);
+    font-family: Manrope, system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+  #stage canvas { display: block; touch-action: none; }
+  /* виньетка */
+  #vignette { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(120% 90% at 50% 55%, transparent 55%, rgba(8,7,6,0.65) 100%),
+                linear-gradient(to bottom, rgba(21,19,15,0.95) 0%, rgba(21,19,15,0) 13%); }
+  .glass { background: var(--glass); backdrop-filter: blur(18px) saturate(1.3); -webkit-backdrop-filter: blur(18px) saturate(1.3);
+    border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 10px 40px rgba(0,0,0,0.35); }
+
+  #brand { position: fixed; top: 20px; left: 24px; letter-spacing: 0.32em; font-weight: 600; font-size: 13px; text-transform: uppercase; color: var(--txt); opacity: 0.9; }
+  #brand small { display: block; letter-spacing: 0.08em; text-transform: none; font-weight: 400; color: var(--mut); margin-top: 4px; font-size: 11.5px; }
+
+  #tools { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); display: flex; gap: 4px; padding: 5px; }
+  #tools button { all: unset; cursor: pointer; padding: 10px 16px; border-radius: 13px; font-size: 13px; font-weight: 500; color: var(--mut); display: flex; align-items: center; gap: 8px; transition: .2s; }
+  #tools button svg { width: 17px; height: 17px; }
+  #tools button.on { background: rgba(217,179,140,0.16); color: var(--acc); }
+  #tools button:hover:not(.on) { color: var(--txt); }
+
+  #panelToggle { all: unset; position: fixed; top: 16px; right: 16px; width: 42px; height: 42px; display: grid; place-items: center; cursor: pointer; z-index: 3; }
+  #panel { position: fixed; top: 16px; right: 16px; width: 270px; padding: 18px 18px 16px; transform: translateX(calc(100% + 30px)); transition: transform .35s cubic-bezier(.2,.8,.2,1); z-index: 2; }
+  #panel.open { transform: none; }
+  #panel h3 { margin: 0 0 14px; font-size: 12px; letter-spacing: .18em; text-transform: uppercase; color: var(--mut); font-weight: 600; }
+  .row { margin: 0 0 14px; }
+  .row label { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--mut); margin-bottom: 7px; }
+  .row label b { color: var(--txt); font-weight: 600; }
+  input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 3px; border-radius: 3px; background: rgba(255,255,255,0.14); outline: none; }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%; background: var(--acc); border: 3px solid #1b1915; cursor: pointer; }
+  input[type=range]::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: var(--acc); border: 3px solid #1b1915; }
+  #colors { display: flex; gap: 9px; flex-wrap: wrap; }
+  .sw { all: unset; width: 26px; height: 26px; border-radius: 50%; cursor: pointer; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.18); transition: .2s; }
+  .sw.on { box-shadow: 0 0 0 2px #1b1915, 0 0 0 4px var(--acc); }
+  .toggle { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; color: var(--mut); }
+  .toggle input { accent-color: var(--acc); width: 16px; height: 16px; }
+  #reset { all: unset; display: block; text-align: center; width: 100%; padding: 11px 0; margin-top: 6px; border-radius: 12px; cursor: pointer;
+    background: rgba(217,179,140,0.14); color: var(--acc); font-size: 13px; font-weight: 600; }
+  #reset:hover { background: rgba(217,179,140,0.22); }
+
+  #hint { position: fixed; left: 50%; bottom: 92px; transform: translateX(-50%); font-size: 12.5px; color: var(--mut); text-align: center; transition: opacity .6s; pointer-events: none; white-space: nowrap; }
+  #hint.hide { opacity: 0; }
+  #stats { position: fixed; left: 14px; bottom: 10px; font-size: 10.5px; color: rgba(255,255,255,0.25); font-variant-numeric: tabular-nums; }
+  #loading { position: fixed; inset: 0; display: grid; place-items: center; background: #15130f; color: var(--mut); font-size: 13px; letter-spacing: .2em; text-transform: uppercase; transition: opacity .8s; z-index: 10; }
+  #loading.hide { opacity: 0; pointer-events: none; }
+  @media (max-width: 640px) {
+    #brand { top: 14px; left: 16px; }
+    #tools { bottom: 14px; } #tools button { padding: 10px 12px; font-size: 12px; }
+    #hint { bottom: 76px; font-size: 11.5px; }
+    #panel { width: calc(100vw - 32px); }
+    #stats { display: none; }
   }
-  #ui.collapsed .body { display: none; }
-  #ui header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  #ui h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .2px; }
-  #toggle { background: none; border: 0; color: #aaa; font-size: 16px; cursor: pointer; padding: 0 4px; }
-  .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 12px 0 10px; }
-  .modes button, #reset {
-    background: #2a2c37; color: #ddd; border: 1px solid #383b48; border-radius: 9px;
-    padding: 7px 0; font-size: 12px; cursor: pointer;
-  }
-  .modes button.on { background: #e85d8a; border-color: #e85d8a; color: #fff; }
-  label { display: block; margin: 8px 0 2px; color: #bbb; }
-  input[type=range] { width: 100%; accent-color: #e85d8a; }
-  .colors { display: flex; gap: 8px; margin: 8px 0 12px; }
-  .sw { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; box-shadow: inset 0 0 0 1px rgba(255,255,255,.2); }
-  .sw.on { border-color: #e85d8a; }
-  #reset { width: 100%; }
-  .hint { color: #8a8d9a; font-size: 11.5px; line-height: 1.4; margin: 10px 0 0; }
-  #stats { position: fixed; right: 10px; bottom: 8px; font-size: 11px; color: #777; font-variant-numeric: tabular-nums; }
 </style>
 <script type="importmap">
-{
-  "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
-  }
-}
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
 </script>
 </head>
 <body>
-<div id="ui">
-  <header><h1>Колготки · физика</h1><button id="toggle" title="Свернуть">▾</button></header>
-  <div class="body">
-    <div class="modes">
-      <button data-mode="pull" class="on">✋ Тянуть</button>
-      <button data-mode="scratch">💅 Рвать</button>
-      <button data-mode="press">👆 Нажать</button>
-    </div>
-    <label>Плотность: <b id="denv">40</b> den</label>
-    <input type="range" id="den" min="8" max="120" value="40">
-    <label>Прочность ткани: <b id="strv">1.0</b>×</label>
-    <input type="range" id="str" min="0.4" max="2.5" step="0.05" value="1">
-    <label>Цвет</label>
-    <div class="colors" id="colors"></div>
-    <button id="reset">↺ Новые колготки</button>
-    <p class="hint">Тяни ткань, пока не порвётся. Под натяжением дырки пускают стрелки. Ноги мягкие, можно нажать. По пустому месту: вращать камеру, колесо или щипок: зум.</p>
-  </div>
+<div id="stage"></div>
+<div id="vignette"></div>
+
+<div id="brand">Nylon<small>физика колготок</small></div>
+
+<button id="panelToggle" class="glass" title="Настройки">
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#eae5df" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+</button>
+<div id="panel" class="glass">
+  <h3>Колготки</h3>
+  <div class="row"><label>Плотность <b><span id="denv">30</span> den</b></label><input type="range" id="den" min="8" max="120" value="30"></div>
+  <div class="row"><label>Прочность <b><span id="strv">1.0</span>×</b></label><input type="range" id="str" min="0.4" max="3" step="0.05" value="1"></div>
+  <div class="row"><label>Цвет</label><div id="colors"></div></div>
+  <div class="row toggle"><span>Юбка</span><input type="checkbox" id="skirt" checked></div>
+  <button id="reset">Новая пара</button>
 </div>
+
+<div id="tools" class="glass">
+  <button data-mode="pull" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11.5v-8a1.5 1.5 0 0 1 3 0V12M14 6.5a1.5 1.5 0 0 1 3 0V13M17 8.5a1.5 1.5 0 0 1 3 0V15a6 6 0 0 1-6 6h-2a6 6 0 0 1-5-2.7L4.3 14a1.6 1.6 0 0 1 2.6-1.8L8 13.5"/></svg>Тянуть</button>
+  <button data-mode="scratch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 19L19 5M8 20l11-11M4 16L16 4"/></svg>Рвать</button>
+  <button data-mode="press"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg>Нажать</button>
+</div>
+<div id="hint">Схвати ткань и тяни. Пустое место: вращать камеру</div>
 <div id="stats"></div>
+<div id="loading">загрузка</div>
+
 <script type="module" src="./app.js"></script>
 </body>
 </html>
